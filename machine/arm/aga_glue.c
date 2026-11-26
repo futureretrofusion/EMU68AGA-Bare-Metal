@@ -2022,34 +2022,18 @@ int aga_trap_read(uint64_t far, int size, uint64_t *value, uint64_t *value2)
     /* Beam registri obilaze mutex - vidi aga_peek_beam. Oni su 90% svih
        readova koje igra napravi, a lockanje ih je zasitilo mašinu. */
     if (aga_is_beam_reg(reg)) {
-        uint64_t tpc = ticks_per_cck, base = beam_tick, add = 0;
-        if (tpc) {
+        /* Use a single coherent beam position and timing word. Pi3 retains
+           unpaced reads; the Pi4 two-CCK spin wait is not imported. */
+        uint32_t bw=aga_beam_word(aga);
+        uint64_t tpc=ticks_per_cck,base=beam_tick,add=0;
+        if(tpc && aga_beam_mode!=1) {
             uint64_t now;
             __asm__ volatile("mrs %0, CNTVCT_EL0" : "=r"(now));
-            if (now > base && aga_beam_mode != 1) add = (now - base) / tpc;
-            /* Nikad više od jednog pacing stepa ispred linije do koje je
-               chipset core stigao. Estimate je prije trčao do $FFFF colour
-               clockova - veći dio framea - ispred nje kad god bi loop stao
-               (prezentiranje framea traje ~0.9 ms), i program koji se utrkuje
-               s beamom crtao je u linije za koje je vjerovao da su već na
-               ekranu: Nexus 7 Gouraud scena pokazivala je fiksni horizontalni
-               rez sa starim objektom ispod, nestao s isključenim estimateom.
-               Unutar stepa beam se još miče, pa exact-position raster wait
-               vidi svaku vrijednost. Mode 2 = stari način. */
-            if (aga_beam_mode == 2) { if (add > 0xFFFF) add = 0xFFFF; }
-            else {
-                if (add > BEAM_LEAD_CCK) add = BEAM_LEAD_CCK;
-                /* AGA-PiStorm 1.118: never report beyond the line the core
-                   is actually rendering. */
-                int h = aga_get_hpos(aga), mh = aga_cycles_per_line(aga);
-                if (mh > 0 && h >= 0) {
-                    if (h >= mh - 1) add = 0;
-                    else if ((uint64_t)h + add >= (uint64_t)mh)
-                        add = (uint64_t)(mh - 1 - h);
-                }
-            }
+            if(now>base)add=(now-base)/tpc;
+            uint64_t limit=aga_beam_mode==2?0xffff:BEAM_LEAD_CCK;
+            if(add>limit)add=limit;
         }
-        *value = aga_peek_beam_at(aga, reg, size, (uint32_t)add);
+        *value=aga_beam_value(aga,bw,reg,size,(uint32_t)add,aga_beam_mode!=2);
         aga_diag_beam_value((uint16_t)*value);   /* the values a raster wait keeps seeing */
 #ifdef AGA_PROBES
         /* Igra koja čeka točno jednu raster liniju radi to na jedan od dva
@@ -2089,13 +2073,13 @@ int aga_trap_read(uint64_t far, int size, uint64_t *value, uint64_t *value2)
                    interpolacija sleti */
                 aga_diag_beam_byte((uint8_t)*value, gap, reg == 0x007);
             } else {
-                uint32_t both = aga_peek_beam_at(aga, VPOSR, 4, (uint32_t)add);
+                uint32_t both = aga_beam_value(aga,bw,VPOSR,4,(uint32_t)add,aga_beam_mode!=2);
                 pair_line0 = (((both >> 16) & 7) << 8) | ((both >> 8) & 0xFF);
                 pair_t0 = now2; pair_hi = (uint16_t)*value; pair_open = 1;
             }
             if (reg == 0x006 && pair_open) {
                 aga_diag_beam_line((uint16_t)(((pair_hi & 7) << 8) | (*value & 0xFF)), gap);
-                uint32_t both = aga_peek_beam_at(aga, VPOSR, 4, (uint32_t)add);
+                uint32_t both = aga_beam_value(aga,bw,VPOSR,4,(uint32_t)add,aga_beam_mode!=2);
                 uint32_t line_now = (((both >> 16) & 7) << 8) | ((both >> 8) & 0xFF);
                 aga_diag_inc(AGA_D_BEAM_PAIRS);
                 if (line_now != pair_line0) aga_diag_inc(AGA_D_BEAM_PAIR_SKIPS);
@@ -3579,6 +3563,7 @@ void aga_machine_reset(void)
     aga_custom_wput(aga, 0x1F2, ctrl);        /* sačuvaj fullscreen/windowed izbor */
     unlock();
 #ifdef FRF_VIRTUAL_AGA
+    emu68_set_aga_ipl(0);
     /* A guest RESET instruction / ColdReboot also revokes old P96 HDMI
      * ownership; not only the new USB soft-reset combinations. */
     aga_program_rtg_yield=0;

@@ -67,4 +67,115 @@ void aga_load_registers(aga_t *a, const uint16_t *regs)
     a->nchanges = 0;
     pf_start_line(a);
     cop_start_line(a);
+    beam_publish(a);
+}
+
+/* AGA-STORM 1.123 save-state core, adapted to the FRF standalone fork.
+ * The upstream layout copies struct aga. Our fork also has host callbacks,
+ * a separately allocated virtual floppy controller, atomic beam publication,
+ * three external HVS pages and an embedded two-page scratch area.
+ * Do not serialize host addresses or pixels; do not restore live ownership.
+ *
+ * This format is an internal, same-build, same-endian trusted image, not the
+ * on-disk WHDLoad container. Checksum detects accidental corruption, not
+ * hostile forgery. Full guest-side lifecycle and paused CPU integration are
+ * required before exposing it to users.
+ */
+#include <stddef.h>
+#define FRF_STATE_MAGIC 0x46525331u /* FRS1 */
+#define FRF_STATE_VERSION 0x00031501u
+struct frf_state_header {
+    uint32_t magic, version, payload_bytes, chipmask, checksum, layout;
+};
+struct frf_state_span { size_t off, len; };
+#define FRF_KEEP(member) { offsetof(struct aga,member), sizeof(((struct aga*)0)->member) }
+/* Sorted by the actual layout. Preserve rather than importing any pointer,
+   asynchronous beam word, live framebuffer index or trace allocation. */
+static const struct frf_state_span frf_keep[] = {
+    FRF_KEEP(hooks), FRF_KEEP(chip), FRF_KEEP(chipmask),
+    FRF_KEEP(log), FRF_KEEP(log_user), FRF_KEEP(beam_word),
+    FRF_KEEP(fb), FRF_KEEP(fb_external), FRF_KEEP(fb_count),
+    FRF_KEEP(fb_store), FRF_KEEP(fb_cur), FRF_KEEP(fb_done),
+    FRF_KEEP(dsk),
+#ifdef AGA_TRACE
+    FRF_KEEP(trace), FRF_KEEP(trace_cur), FRF_KEEP(trace_done),
+#endif
+};
+#undef FRF_KEEP
+#define FRF_KEEP_N (sizeof(frf_keep)/sizeof(frf_keep[0]))
+
+static uint32_t frf_state_hash(const uint8_t *p,size_t n)
+{
+    uint32_t h=2166136261u;
+    for(size_t i=0;i<n;i++) h=(h^p[i])*16777619u;
+    return h;
+}
+static uint32_t frf_state_layout(void)
+{
+    /* Detect different compile configurations even with equal total size. */
+    uint32_t h=(uint32_t)sizeof(struct aga);
+    for(size_t i=0;i<FRF_KEEP_N;i++) {
+        h=(h^(uint32_t)frf_keep[i].off)*16777619u;
+        h=(h^(uint32_t)frf_keep[i].len)*16777619u;
+    }
+    return h;
+}
+size_t aga_state_size(void)
+{
+    return sizeof(struct frf_state_header)+sizeof(struct aga);
+}
+int aga_state_save(const aga_t *a,void *dst,size_t bytes)
+{
+    if(!a||!dst||bytes!=aga_state_size())return 0;
+    uint8_t *p=(uint8_t*)dst+sizeof(struct frf_state_header);
+    /* Segment copy avoids even reading beam_word non-atomically. */
+    size_t pos=0;
+    for(size_t i=0;i<FRF_KEEP_N;i++){
+        const struct frf_state_span *s=&frf_keep[i];
+        memcpy(p+pos,(const uint8_t*)a+pos,s->off-pos);
+        memset(p+s->off,0,s->len);
+        pos=s->off+s->len;
+    }
+    memcpy(p+pos,(const uint8_t*)a+pos,sizeof(struct aga)-pos);
+    struct frf_state_header h={FRF_STATE_MAGIC,FRF_STATE_VERSION,
+        sizeof(struct aga),a->chipmask,frf_state_hash(p,sizeof(struct aga)),
+        frf_state_layout()};
+    memcpy(dst,&h,sizeof h);
+    return 1;
+}
+int aga_state_validate(const aga_t *a,const void *src,size_t bytes)
+{
+    if(!a||!src||bytes!=aga_state_size())return 0;
+    struct frf_state_header h;
+    memcpy(&h,src,sizeof h);
+    if(h.magic!=FRF_STATE_MAGIC||h.version!=FRF_STATE_VERSION||
+        h.payload_bytes!=sizeof(struct aga)||h.chipmask!=a->chipmask||
+        h.layout!=frf_state_layout())return 0;
+    const uint8_t *p=(const uint8_t*)src+sizeof h;
+    if(h.checksum!=frf_state_hash(p,sizeof(struct aga)))return 0;
+    for(size_t i=0;i<FRF_KEEP_N;i++)
+        for(size_t j=0;j<frf_keep[i].len;j++)
+            if(p[frf_keep[i].off+j])return 0;
+    return 1;
+}
+int aga_state_load(aga_t *a,const void *src,size_t bytes)
+{
+    if(!aga_state_validate(a,src,bytes))return 0;
+    const uint8_t *p=(const uint8_t*)src+sizeof(struct frf_state_header);
+    size_t pos=0;
+    for(size_t i=0;i<FRF_KEEP_N;i++){
+        const struct frf_state_span *s=&frf_keep[i];
+        memcpy((uint8_t*)a+pos,p+pos,s->off-pos);
+        pos=s->off+s->len;
+    }
+    memcpy((uint8_t*)a+pos,p+pos,sizeof(struct aga)-pos);
+    a->bright_dirty=1;
+    beam_publish(a);
+    a->ipl=-1;
+    aga_update_ipl(a);
+    return 1;
+}
+uint16_t aga_state_intena(const aga_t *a)
+{
+    return a ? a->intena : 0;
 }

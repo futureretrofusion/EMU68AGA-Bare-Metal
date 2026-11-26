@@ -81,6 +81,59 @@ static inline void sharp_area_kernel(uint32_t step, uint32_t w[SHARP_KERNEL_WORD
         w[i] = half[i < 6 ? i : SHARP_KERNEL_WORDS - i - 1];
 }
 
+/* AGA-STORM 1.123 adjustable area/tent filter (GPL-2.0-only). */
+static inline void sharp_soft_kernel(uint32_t step, int soft, uint32_t w[SHARP_KERNEL_WORDS])
+{
+    int32_t c[16];
+    uint32_t half[6] = { 0, 0, 0, 0, 0, 0 };
+    if (!step) step = 1;
+    if (soft < 0) soft = 0;
+    if (soft > 100) soft = 100;
+    int32_t hw = 65536 + soft * 655;                    /* poluširina tenta, 16.16 */
+    for (int i = 0; i < 16; i++) {
+        int32_t x = (31 - 2 * i) * 4096;                /* x = (31 - 2i) / 16 */
+        int32_t num = 32768 + (int32_t)(step / 2) - x;
+        int32_t v = num <= 0 ? 0 : (int32_t)(((int64_t)num * 256 + (int32_t)(step / 2)) / (int32_t)step);
+        if (v > 256) v = 256;
+        if (soft) {
+            int32_t tent = x >= hw ? 0 : (int32_t)(((int64_t)(hw - x) * 256 + hw / 2) / hw);
+            v = (v * (100 - soft) + tent * soft + 50) / 100;
+        }
+        c[i] = v;
+    }
+    for (int p = 0; p < 4; p++) {
+        int g[4] = { p, 7 - p, 8 + p, 15 - p };
+        int32_t s = 0;
+        int big = 0, next = -1;
+        if (soft) {
+            /* četiri tenta se zbroje na poluširinu puta 256: prvo skalirano
+               natrag na 256, pa je zaokruženje ispod samo jedan korak */
+            int32_t t4 = c[g[0]] + c[g[1]] + c[g[2]] + c[g[3]];
+            if (t4 > 0)
+                for (int k = 0; k < 4; k++) c[g[k]] = (c[g[k]] * 256 + t4 / 2) / t4;
+        }
+        for (int k = 0; k < 4; k++) {
+            if (c[g[k]] > 255) c[g[k]] = 255;
+            s += c[g[k]];
+            if (c[g[k]] > c[g[big]]) big = k;
+        }
+        /* nearest tap prvi, da izjednačenje ide njemu: g[] ide od najdaljeg
+           do najbližeg, a Linuxov nearest kernel stavlja svoju 1 uz 255
+           također (RGB2RTG je izjednačenje dao najdaljem) */
+        for (int k = 3; k >= 0; k--)
+            if (k != big && (next < 0 || c[g[k]] > c[g[next]])) next = k;
+        /* razliku zaokruženja na najveći, do 255; ostatak na sljedeći */
+        int32_t d = 256 - s, room = 255 - c[g[big]], add = d < room ? d : room;
+        c[g[big]] += add;
+        c[g[next]] += d - add;
+    }
+    for (int i = 0; i < 16; i++)
+        half[i / 3] |= (uint32_t)(c[i] & 0x1ff) << (9 * (i % 3));
+    half[5] |= half[5] << 9;                            /* 15, 15, 0 */
+    for (int i = 0; i < SHARP_KERNEL_WORDS; i++)
+        w[i] = half[i < 6 ? i : SHARP_KERNEL_WORDS - i - 1];
+}
+
 /* Kernel kako će ga HVS čitati: četiri tapa svake faze zbrajaju se u 256,
    nijedan preko 255, a riječi su zrcaljene. GCC 14.2 za big-endian AArch64
    s -mtune=cortex-a53 jednom je sastavio sharp_area_kernel s dvije

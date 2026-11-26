@@ -242,6 +242,7 @@ typedef struct playfield {
     int      line_delayoffset;    /* UAE delay pomak za neporavnate početke dohvaćanja (lores px) */
 } playfield_t;
 
+void beam_publish(aga_t *a);
 struct aga {
     aga_config_t cfg;
     aga_hooks_t  hooks;
@@ -252,6 +253,7 @@ struct aga {
 
     /* zraka */
     int hpos, vpos, lof, maxhpos, maxvpos, ntsc;
+    uint32_t beam_word;
     int lol;                    /* this line is a long one (NTSC, 228 cck): maxhpos includes it */
     int ntsc_strap;             /* the Alice's PAL/NTSC strap, VPOSR's ID: cfg.ntsc at the reset */
     int vblank_end;

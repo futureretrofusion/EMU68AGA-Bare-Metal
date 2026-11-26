@@ -136,6 +136,8 @@ static const uint32_t *cur_kernel_h = kernel_words, *cur_kernel_v = kernel_words
    factor, and the area kernel for its step where it is not (aga_sharp.h,
    sharp_fit below) - every Amiga pixel as wide and as tall as the next */
 static uint32_t kernel_area_h[SHARP_KERNEL_WORDS], kernel_area_v[SHARP_KERNEL_WORDS];
+static int soft_h,soft_v,area_soft_h,area_soft_v;
+static int soft_request_h,soft_request_v;
 static uint32_t area_step_h, area_step_v;   /* za što su napravljeni; 0 ništa */
 static int cur_look = 1;
 
@@ -857,13 +859,21 @@ static void sharp_fit(void)
     /* kernel koji padne svoju provjeru (sharp_kernel_ok) ne koristi se:
        nearest umjesto njega, neujednačeni pikseli ali bez tamnih redova */
     static int bad_logged;
-    if (sharp_uneven(scale_x)) {
-        if (area_step_h != scale_x) { sharp_area_kernel(scale_x, kernel_area_h); area_step_h = scale_x; made = 1; }
+    if (sharp_uneven(scale_x) || (soft_h && scale_x && scale_x<0x10000)) {
+        if (area_step_h != scale_x || area_soft_h != soft_h) {
+            if(soft_h) sharp_soft_kernel(scale_x,soft_h,kernel_area_h);
+            else sharp_area_kernel(scale_x,kernel_area_h);
+            area_step_h=scale_x; area_soft_h=soft_h; made=1;
+        }
         if (sharp_kernel_ok(kernel_area_h)) h = kernel_area_h;
         else if (!bad_logged++) aga_diag_log("[AGA] HVS: Sharp's area kernel failed its check - nearest instead");
     }
-    if (sharp_uneven(scale_y)) {
-        if (area_step_v != scale_y) { sharp_area_kernel(scale_y, kernel_area_v); area_step_v = scale_y; made = 1; }
+    if (sharp_uneven(scale_y) || (soft_v && scale_y && scale_y<0x10000)) {
+        if (area_step_v != scale_y || area_soft_v != soft_v) {
+            if(soft_v) sharp_soft_kernel(scale_y,soft_v,kernel_area_v);
+            else sharp_area_kernel(scale_y,kernel_area_v);
+            area_step_v=scale_y; area_soft_v=soft_v; made=1;
+        }
         if (sharp_kernel_ok(kernel_area_v)) v = kernel_area_v;
         else if (!bad_logged++) aga_diag_log("[AGA] HVS: Sharp's area kernel failed its check - nearest instead");
     }
@@ -898,6 +908,16 @@ void aga_video_set_frame(int woven, int row, int ntsc)
     frame_ntsc = ntsc;
     if (changed) apply_crop();
     else if (woven) set_source();
+    int sh=__atomic_load_n(&soft_request_h,__ATOMIC_ACQUIRE);
+    int sv=__atomic_load_n(&soft_request_v,__ATOMIC_ACQUIRE);
+    if(sh!=soft_h || sv!=soft_v) {
+        soft_h=sh;soft_v=sv;sharp_fit();zoom_gen++;
+    }
+}
+static void aga_video_set_soft(int down,int pct)
+{
+    pct=pct<0?0:pct>100?100:pct;
+    __atomic_store_n(down?&soft_request_v:&soft_request_h,pct,__ATOMIC_RELEASE);
 }
 static void calib_refresh(void);   /* the Position screen, below */
 
@@ -1709,13 +1729,13 @@ static void osd_set_open(int on);              /* niže: otvaranje skriva i port
 enum { OI_SCAN, OI_SHAPE, OI_MASK, OI_LOOK, OI_SIZE, OI_SCALE, OI_BRIGHT, OI_GAMMA, OI_FLICKER,
        OI_HUD, OI_SAVE, OI_SS_SLOT, OI_SS_WRITE, OI_SS_READ, OI_HDMI_VOLUME,
        OI_DISPLAY_DETAIL, OI_DF_SLOT, OI_DF0_INSERT, OI_DF0_EJECT,
-       OI_DF1_INSERT, OI_DF1_EJECT, OI_AMIGA_RESET, OI_CLOSE, OI_N };
+       OI_DF1_INSERT, OI_DF1_EJECT, OI_AMIGA_RESET, OI_SOFT_H, OI_SOFT_V, OI_CLOSE, OI_N };
 static const char *const osd_label[OI_N] = {
     "SCANLINES", "SHAPE", "CRT MASK", "LOOK", "SIZE", "SCALE", "BRIGHTNESS", "GAMMA",
     "FLICKER FIXER", "MONITOR", "SAVE FOR THIS GAME", "STATE SLOT", "SAVE STATE",
     "LOAD STATE", "HDMI VOLUME", "DISPLAY DETAIL", "ADF SLOT",
     "DF0 INSERT", "DF0 EJECT", "DF1 INSERT", "DF1 EJECT",
-    "AMIGA SOFT RESET", "CLOSE",
+    "AMIGA SOFT RESET", "SOFT H", "SOFT V", "CLOSE",
 };
 /* Size (RTG Imageov): koliko se framea pokazuje - FULL zadržava igrin
    border, pa ga Fill i dalje pokazuje oko slike; 640x256 ili Auto ispune
@@ -1732,6 +1752,8 @@ static int osd_value(int item)
     int b, g, w;
     aga_tone_get(&b, &g, &w);
     switch (item) {
+    case OI_SOFT_H: return __atomic_load_n(&soft_request_h,__ATOMIC_ACQUIRE);
+    case OI_SOFT_V: return __atomic_load_n(&soft_request_v,__ATOMIC_ACQUIRE);
     case OI_SCAN:    return scan_pct;
     case OI_SHAPE:   return scan_shape;
     case OI_MASK:    return grille_level;
@@ -1771,6 +1793,7 @@ static void osd_value_text(int item, char *buf)
     case OI_LOOK:    s = look_names[v >= 0 && v < 3 ? v : 1]; break;
     case OI_SIZE:    s = size_names[v >= 0 && v < 5 ? v : 0]; break;
     case OI_SCALE:   s = scale_names[v & 7]; break;
+    case OI_SOFT_H: case OI_SOFT_V: {char *p=osd_num(buf,v);p[0]='%';p[1]=0;} return;
     case OI_BRIGHT:  { char *p = osd_num(buf, bright_pct[v >= 0 && v < 5 ? v : 0]); p[0] = '%'; p[1] = 0; } return;
     case OI_GAMMA:   s = gamma_names[v >= 0 && v < 3 ? v : 0]; break;
     case OI_FLICKER: case OI_HUD: s = v ? "ON" : "OFF"; break;
@@ -1826,6 +1849,7 @@ static void osd_change(int item, int dir)
     case OI_LOOK:    aga_video_set_look((v + dir + 3) % 3); break;
     case OI_SIZE:    aga_video_set_zoom((v + dir + 5) % 5); break;
     case OI_SCALE:   aga_video_set_scale((v + dir + 8) % 8); break;
+    case OI_SOFT_H: case OI_SOFT_V: aga_video_set_soft(item==OI_SOFT_V,v+dir*10);break;
     case OI_BRIGHT:  aga_brightness(v + dir < 0 ? 0 : v + dir > 4 ? 4 : v + dir); break;
     case OI_GAMMA:   aga_gamma((v + dir + 3) % 3); break;
     case OI_FLICKER: aga_flickerfix(!v); break;

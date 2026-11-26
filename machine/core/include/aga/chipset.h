@@ -240,6 +240,17 @@ void     aga_set_color(aga_t *a, int index, uint32_t rgb);          /* palette e
    frame-start state: write-only registers are written, strobes skipped,
    SET/CLR registers loaded absolutely. Beam is reset to line 0. */
 void     aga_load_registers(aga_t *a, const uint16_t *regs);
+/* FRF port of AGA-STORM 1.123 core save states.
+ * Internal trusted state only: both CPU and chipset must be stopped by caller.
+ * Disk, Chip RAM, CIA and CPU state are separate. Framebuffer contents are
+ * not restored; presentation must be rearmed before resuming the live machine.
+ * Return 1 on success, 0 on validation failure, with no changes on failure. */
+size_t   aga_state_size(void);
+int      aga_state_save(const aga_t *a, void *dst, size_t bytes);
+int      aga_state_validate(const aga_t *a, const void *src, size_t bytes);
+int      aga_state_load(aga_t *a, const void *src, size_t bytes);
+uint16_t aga_state_intena(const aga_t *a);
+
 
 /* ---- DMA slot trace (build the core with -DAGA_TRACE) --------------------- */
 /* One entry per (line, colour clock) of the frame being drawn, laid out as
@@ -269,6 +280,15 @@ const aga_slot_t *aga_dma_trace(const aga_t *a);
 /* Lock-free beam read: VPOSR/VHPOSR straight from vpos/hpos, no mutex. These
    are the hottest registers a game touches (every short delay is a beam wait),
    and serialising them against the chipset thread costs more than the read. */
+/* R148: independently selectable test-candidate beam path. */
+#ifndef FRF_R148_BEAM
+#define FRF_R148_BEAM 1
+#endif
+#ifndef FRF_R148_BEAM_PACING
+#define FRF_R148_BEAM_PACING 1
+#endif
+uint32_t aga_beam_word(const aga_t *a);
+uint32_t aga_beam_value(const aga_t *a, uint32_t bw, uint32_t reg, int size, uint32_t add_cck, int same_line);
 int      aga_is_beam_reg(uint32_t reg);
 uint32_t aga_peek_beam(const aga_t *a, uint32_t reg, int size);
 /* same, plus the colour clocks elapsed since the chipset thread last stepped,

@@ -12,6 +12,7 @@
  * UAE i WinUAE su GPL, kao i ova datoteka.
  */
 #include <stdlib.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include "internal.h"
@@ -108,6 +109,21 @@ static inline int line_toggles(const aga_t *a)
     return a->ntsc && !(a->beamcon0 & BEAMCON0_LOLDIS);
 }
 
+/* Snapshot all interpolation metadata as well as position in one word.
+ * h:0..8, NTSC:9, toggle:10, strap:11, v:16..26, LOL:30, LOF:31. */
+void beam_publish(aga_t *a)
+{
+#if FRF_R148_BEAM
+    uint32_t w = ((uint32_t)(a->vpos & 0x7ff) << 16) | ((uint32_t)a->hpos & 0x1ff)
+        | (a->ntsc ? 1u << 9 : 0) | (line_toggles(a) ? 1u << 10 : 0)
+        | (a->ntsc_strap ? 1u << 11 : 0)
+        | (a->lol ? 1u << 30 : 0) | (a->lof ? 1u << 31 : 0);
+    __atomic_store_n(&a->beam_word, w, __ATOMIC_RELEASE);
+#else
+    (void)a;
+#endif
+}
+
 static void set_line_length(aga_t *a)
 {
     if (!line_toggles(a))
@@ -183,7 +199,14 @@ void aga_reset(aga_t *a)
     aga_slot_t *tr0 = a->trace[0], *tr1 = a->trace[1];
 #endif
 
+    /* Readers may still observe the last coherent beam while RESET runs. */
+#if FRF_R148_BEAM
+    memset(a, 0, offsetof(aga_t, beam_word));
+    memset((char *)a + offsetof(aga_t, beam_word) + sizeof a->beam_word, 0,
+           sizeof *a - offsetof(aga_t, beam_word) - sizeof a->beam_word);
+#else
     memset(a, 0, sizeof *a);
+#endif
     a->blt.no_hold = nohold;
     a->dsk = dsk;
     a->fb[0] = fb0 ? fb0 : a->fb_store[0];
@@ -235,6 +258,7 @@ void aga_reset(aga_t *a)
     aga_update_ipl(a);
     pf_start_line(a);
     cop_start_line(a);
+    beam_publish(a);
 }
 
 /* --------------------------------------------------------------------------
@@ -261,15 +285,21 @@ static const uint8_t intlevel[15] = {
     4, 4, 4, 4,        /* AUD0..3 */
     5, 5,              /* RBF DSKSYN */
     6,                 /* EXTER */
-    0
+    6                  /* R147 (AGA-STORM 1.122-1): INTREQ bit 14 can
+                          itself request level 6, provided INTENA bit 14
+                          and the master enable are set. Some AGA games
+                          (e.g. Marvin's Marvellous Adventure) depend
+                          on this source. */
 };
 
 void aga_update_ipl(aga_t *a)
 {
     int ipl = 0;
     if (a->intena & INTF_INTEN) {
-        uint16_t pending = a->intreq & a->intena & 0x3FFF;
-        for (int i = 13; i >= 0; i--) {
+        /* Include bit 14 as an interrupt source; bit 15 is the SET/CLR
+           command flag and is never stored as a pending interrupt. */
+        uint16_t pending = a->intreq & a->intena & 0x7FFF;
+        for (int i = 14; i >= 0; i--) {
             if (pending & (1 << i)) { ipl = intlevel[i]; break; }
         }
     }
@@ -415,7 +445,9 @@ static void INTREQ_write(aga_t *a, uint16_t v)
         if (a->blt.fin_count - a->blt.acked_fin >= 2) { a->blt.lost++; a->blt.lost_frame = (uint32_t)a->frame; }
         a->blt.acked_fin = a->blt.fin_count;
     }
-    setclr(&a->intreq, v & 0xBFFF);
+    /* R147: do not mask bit 14 off. SET/CLR commands may now latch or
+       acknowledge the level-6 INTEN request just like other sources. */
+    setclr(&a->intreq, v);
     /* A BLIT acknowledge clears whatever completions it finds, as on the
        hardware. Two attempts to protect a program that starts its next blit
        before acknowledging the last (Synergy's chunky-to-planar chain, which
@@ -479,9 +511,11 @@ void aga_custom_wput(aga_t *a, uint32_t reg, uint16_t v)
             set_line_length(a);
         }
         a->vpos = (a->vpos & 0xFF) | ((v & 7) << 8);
+        beam_publish(a);
         break;
     case VHPOSW:
         a->vpos = (a->vpos & 0x700) | (v >> 8);
+        beam_publish(a);
         break;
     case COPCON:
         a->copcon = v;
@@ -521,6 +555,7 @@ void aga_custom_wput(aga_t *a, uint32_t reg, uint16_t v)
            on waiting for a PAL raster line that could no longer come round, and
            the screen stayed black for ever. */
         a->beamcon0 = v;
+        beam_publish(a);
         break;
     case HTOTAL: case HSSTOP: case HBSTRT: case HBSTOP: case VTOTAL: case VSSTOP:
     case VBSTRT: case VBSTOP: case HSSTRT: case VSSTRT: case HCENTER:
@@ -748,6 +783,7 @@ void aga_run_cycles(aga_t *a, int cck)
             set_line_length(a);
             start_of_line(a);
         }
+        beam_publish(a);
     }
 }
 
@@ -836,6 +872,75 @@ int aga_is_beam_reg(uint32_t reg) { reg &= 0x1FE; return reg == VPOSR || reg == 
  * times the work. Interpolating at the point of the read costs a divide, and
  * the pacing is against the same clock, so the answer is right.
  */
+#if FRF_R148_BEAM
+uint32_t aga_beam_word(const aga_t *a)
+{
+    return __atomic_load_n(&a->beam_word, __ATOMIC_ACQUIRE);
+}
+
+uint32_t aga_beam_value(const aga_t *a, uint32_t bw, uint32_t reg, int size, uint32_t add_cck, int same_line)
+{
+    (void)a;
+    uint32_t vpos = (bw >> 16) & 0x7FF, hpos = bw & 0x1FF;
+    int lol = (bw >> 30) & 1, lof = (int)(bw >> 31);
+    if (same_line && hpos >= ((bw & (1u << 9)) ? AGA_NTSC_HPOS : AGA_PAL_HPOS) + (uint32_t)lol)
+        hpos = ((bw & (1u << 9)) ? AGA_NTSC_HPOS : AGA_PAL_HPOS) + (uint32_t)lol - 1;
+    if (add_cck) {
+        /* liniju po liniju: NTSC izmjenjuje 228 i 227 colour clockova, pa jedno
+           dijeljenje duljinom linije više ne kaže gdje je beam */
+        uint32_t base = (bw & (1u << 9)) ? AGA_NTSC_HPOS : AGA_PAL_HPOS;
+        uint32_t maxv = ((bw & (1u << 9)) ? AGA_NTSC_VPOS : AGA_PAL_VPOS) + (lof ? 1 : 0);
+        if (!maxv) maxv = 313;
+        uint32_t cur = base + (uint32_t)lol;      /* duljina ove linije (maxhpos) */
+        if (same_line) {
+            if (hpos + 1 >= cur) { add_cck = 0; hpos = cur - 1; }     /* između linija: crta se SAD */
+            else if (hpos + add_cck >= cur) add_cck = cur - 1 - hpos;
+        }
+        hpos += add_cck;
+        if (hpos < cur) {
+            /* još na ovoj liniji */
+        } else if (!(bw & (1u << 10))) {
+            /* prvo ova linija, na svojoj duljini: BEAMCON0 LOLDIS zapisan na
+               dugoj NTSC liniji ostavlja ju 228 clockova, linije nakon nje 227 */
+            hpos -= cur;
+            vpos++;
+            lol = 0;
+            vpos += hpos / base;
+            hpos %= base;
+        } else {
+            /* prvo cijeli parovi linija (jedna duga, jedna kratka: LOL je gdje je
+               bio), pa najviše dvije pojedinačne linije */
+            uint32_t pairs = hpos / (2 * base + 1);
+            hpos -= pairs * (2 * base + 1);
+            vpos += 2 * pairs;
+            while (hpos >= base + (uint32_t)lol) {
+                hpos -= base + (uint32_t)lol;
+                vpos++;
+                lol ^= 1;
+            }
+        }
+        if (vpos >= maxv) vpos %= maxv;
+    }
+    uint16_t vposr  = (uint16_t)(((bw & (1u << 11)) ? VPOSR_ID_AGA_NTSC : VPOSR_ID_AGA_PAL)
+                                 | (lof ? 0x8000 : 0) | (lol ? VPOSR_LOL : 0) | ((vpos >> 8) & 7));
+    uint16_t vhposr = (uint16_t)(((vpos & 0xFF) << 8) | (hpos & 0xFF));
+    uint16_t w = ((reg & 0x1FE) == VPOSR) ? vposr : vhposr;
+    switch (size) {
+    case 1:  return (reg & 1) ? (w & 0xFF) : (w >> 8);
+    case 4:  return ((uint32_t)vposr << 16) | vhposr;   /* longword na $DFF004 */
+    default: return w;
+    }
+}
+
+uint32_t aga_peek_beam_at(const aga_t *a, uint32_t reg, int size, uint32_t add_cck)
+{
+    return aga_beam_value(a, aga_beam_word(a), reg, size, add_cck, 0);
+}
+uint32_t aga_peek_beam(const aga_t *a, uint32_t reg, int size)
+{
+    return aga_beam_value(a, aga_beam_word(a), reg, size, 0, 0);
+}
+#else
 uint32_t aga_peek_beam_at(const aga_t *a, uint32_t reg, int size, uint32_t add_cck)
 {
     uint32_t vpos = (uint32_t)a->vpos, hpos = (uint32_t)a->hpos;
@@ -896,6 +1001,8 @@ uint32_t aga_peek_beam(const aga_t *a, uint32_t reg, int size)
     default: return w;
     }
 }
+
+#endif
 
 uint16_t aga_peek_reg(const aga_t *a, uint32_t reg) { return a->regs[(reg & 0x1FE) >> 1]; }
 uint16_t aga_peek_dmacon(const aga_t *a) { return a->dmacon; }
