@@ -200,6 +200,7 @@ void aga_hdmi_volume(int i);        /* 100 150 200 300 400 %: $5840 + enc(i) (ag
 void aga_hdmi_ahi_nibble(int d);    /* the AHI ring's address, four bits more: $58A0 + E4(d) */
 void aga_hdmi_ahi(int on);          /* the AHI ring at that address on / off: $5895 / $5894 */
 int  aga_hdmi_ahi_live(void);       /* an AHI ring is on (core 3's park runs the pump) */
+void aga_hdmi_snapshot_resync(void);
 void aga_hdmi_pump(void);           /* core 3, parked: the feed for the AHI ring, ~2 ms */
 void aga_hdmi_rate_default(void);   /* the sandbox starts: HDMI back at 48 kHz unless an AHI ring is on */
 struct aga_step;                    /* aga/chipset.h */

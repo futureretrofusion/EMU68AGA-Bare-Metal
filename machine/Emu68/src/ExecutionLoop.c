@@ -8,6 +8,10 @@
 */
 
 #include <M68k.h>
+#ifdef FRF_SNAP_DEV_CAPTURE
+#include <string.h>
+#include "frf_snap_dispatch.h"
+#endif
 #include <cache.h>
 #include <support.h>
 #include <config.h>
@@ -371,6 +375,34 @@ uint32_t emu68_get_irq_check(void) { return emu68_last_irq_check; }
 uint32_t emu68_get_loop_ticks(void) { return emu68_loop_ticks; }
 #endif
 
+#ifdef FRF_SNAP_DEV_CAPTURE
+int frf_snap_cpu_validate(const void *current,const void *saved,size_t bytes,uint32_t pc)
+{
+    if(bytes!=offsetof(struct M68KState,INTF))return 0;
+    const struct M68KState *c=current;
+    struct M68KState v;
+    memcpy(&v,saved,bytes);
+    if(v.PC!=pc||(v.PC&1)||!(v.SR&SR_S)||!(c->SR&SR_S))return 0;
+    /* Restrict to same MMU mapping and supervisor WHDLoad context.
+       No changing host mappings or JIT policy through a saved image. */
+    if(v.TCR!=c->TCR||v.URP!=c->URP||v.SRP!=c->SRP||
+       v.ITT0!=c->ITT0||v.ITT1!=c->ITT1||v.DTT0!=c->DTT0||v.DTT1!=c->DTT1)return 0;
+    if(!frf_snap_cpu_address(v.PC,0)||!frf_snap_cpu_address(c->PC,0)||
+       !frf_snap_cpu_address(v.A[7].u32,1)||!frf_snap_cpu_address(c->A[7].u32,1))return 0;
+    if((v.VBR&3)||!frf_snap_cpu_address(v.VBR,0))return 0;
+    return !c->INTF.RESET&&!c->INTF.ARM_err&&!c->INTF.PPC;
+}
+void frf_snap_jit_reset(void)
+{
+    /* Same mechanism as the native 68k instruction cache flush. Epoch
+       invalidates quick lookups; existing translations must pass CRC. */
+    cache_invalidate_all(ICACHE);
+    LRU_InvalidateAll();
+    ++EPOCH;
+    setLastPC(~0u);
+    __asm__ volatile("dsb ish; isb" ::: "memory");
+}
+#endif
 void MainLoop()
 {
     uint32_t LastPC;
@@ -394,6 +426,19 @@ void MainLoop()
 #ifdef FRF_VIRTUAL_AGA
         if(unlikely(frf_vcia_guest_soft_reset_take())) {
             frf_68k_warm_reset(ctx);
+            continue;
+        }
+#endif
+
+#ifdef FRF_SNAP_DEV_CAPTURE
+        unsigned snap_op=frf_snap_take_request();
+        if(unlikely(snap_op)){
+            /* At a translated-block boundary, not from a custom-register
+               abort. Save the live emulated register context first. */
+            M68K_SaveContext(ctx);
+            (void)frf_snap_capture_dispatch(ctx,offsetof(struct M68KState,INTF),ctx->PC,snap_op);
+            M68K_LoadContext(ctx);
+            setLastPC(~0u);
             continue;
         }
 #endif

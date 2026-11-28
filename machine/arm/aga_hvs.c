@@ -14,6 +14,10 @@
 #include <stdint.h>
 #include "aga/chipset.h"
 #include "aga_glue.h"
+#ifdef FRF_SNAP_DEV_CAPTURE
+#include "frf_snap_dispatch.h"
+#include "frf_snap_status.h"
+#endif
 #if defined(FRF_VIRTUAL_AGA) && defined(FRF_RTG_HANDOFF)
 #include "frf_rtg_handoff.h"
 #endif
@@ -1800,7 +1804,24 @@ static void osd_value_text(int item, char *buf)
     case OI_SAVE:    s = osd_saved ? "OK" : ""; break;               /* sačuvano kad igra završi */
     case OI_SS_SLOT:
         { char *p=osd_num(buf,v); *p=0; } return;
-    case OI_SS_WRITE: case OI_SS_READ: s = "NO ENGINE"; break;
+    case OI_SS_WRITE: case OI_SS_READ:
+#ifdef FRF_SNAP_DEV_CAPTURE
+        {unsigned n=frf_snap_slot_count();unsigned slot=(unsigned)(osd_ss_slot-1);
+         int st=frf_snap_slot_status();
+         s=frf_snap_readiness(n,osd_ss_slot,st);
+         if(!s) {
+            if(st==2)s="SAVING";
+            else if(st==5)s="LOADING";
+            else if(st==3&&item==OI_SS_WRITE)s="SAVED";
+            else if(st==4&&item==OI_SS_READ)s="LOADED";
+            else if(st==-6)s="BUSY";
+            else if(st<0)s="REFUSED";
+            else s=slot>=n?"NO SLOT":item==OI_SS_READ&&!frf_snap_slot_used(slot)?"EMPTY":frf_snap_slot_used(slot)?"USED":"READY";
+         }}
+#else
+        s="NO ENGINE";
+#endif
+        break;
     case OI_HDMI_VOLUME:
         if (v < 0) { s = "MUTE"; break; }
         {
@@ -1854,7 +1875,13 @@ static void osd_change(int item, int dir)
     case OI_GAMMA:   aga_gamma((v + dir + 3) % 3); break;
     case OI_FLICKER: aga_flickerfix(!v); break;
     case OI_HUD:     hud_on = !v; break;
-    case OI_SS_SLOT: osd_ss_slot = frf_osd_slot_step(v,dir); osd_ss_unavailable = 0; break;
+    case OI_SS_SLOT:
+#ifdef FRF_SNAP_DEV_CAPTURE
+        {int n=(int)frf_snap_slot_count();if(!n)n=4;if(v>n)v=1;osd_ss_slot=(v-1+dir+n)%n+1;}
+#else
+        osd_ss_slot=frf_osd_slot_step(v,dir);
+#endif
+        osd_ss_unavailable=0;break;
     case OI_HDMI_VOLUME:
         aga_hdmi_volume(frf_osd_volume_step(v,dir));
         break;
@@ -1864,7 +1891,12 @@ static void osd_change(int item, int dir)
         aga_video_set_look(dir > 0 ? 0 : 2);
         break;
     case OI_SS_WRITE: case OI_SS_READ:
-        osd_ss_unavailable=1; /* no snapshot backend: explicit failure */
+#ifdef FRF_SNAP_DEV_CAPTURE
+        if(item==OI_SS_WRITE)frf_snap_request_slot((unsigned)(osd_ss_slot-1));
+        else frf_snap_request_load((unsigned)(osd_ss_slot-1));
+#else
+        osd_ss_unavailable=1;
+#endif
         return;
     case OI_DF_SLOT:
         osd_adf_slot = ((osd_adf_slot-1+dir+4)%4)+1;

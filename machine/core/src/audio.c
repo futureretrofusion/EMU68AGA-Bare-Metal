@@ -69,6 +69,13 @@ int aga_audio_steps(aga_t *a, aga_step_t *out, int max, uint64_t *now)
     return n;
 }
 
+void aga_audio_snapshot_resync(aga_t *a)
+{
+    ring_rd=ring_wr;
+    acc_l=acc_r=0;acc_cck=0;
+    aud_clock(a);
+    aga_audio_steps_on(a,steps_on);
+}
 void aud_reset(aga_t *a)
 {
     memset(a->aud, 0, sizeof a->aud);

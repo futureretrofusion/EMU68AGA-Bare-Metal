@@ -228,6 +228,13 @@ int aga_disk_inserted(const aga_t *a, int drive)
     return a->dsk && drive >= 0 && drive < AGA_MAX_DRIVES && a->dsk->drv[drive].inserted;
 }
 
+int aga_disk_media_busy(const aga_t *a)
+{
+ if(!a||!a->dsk)return 0;
+ for(int i=0;i<AGA_MAX_DRIVES;i++)if(a->dsk->drv[i].inserted||a->dsk->drv[i].pending_image)return 1;
+ return a->dsk->dma_active;
+}
+
 int aga_disk_active(const aga_t *a)
 {
     if (!a->dsk) return 0;

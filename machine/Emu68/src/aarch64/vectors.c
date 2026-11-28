@@ -10,6 +10,11 @@
 #include <stdint.h>
 #ifdef AGA_PISTORM
 #include "aga_glue.h"
+#ifdef FRF_SNAP_DEV_CAPTURE
+#include "frf_snap_dispatch.h"
+#include "frf_snap_status.h"
+static unsigned frf_snap_query;
+#endif
 #ifdef FRF_VIRTUAL_AGA
 void aga_hdmi_monitor_nibble(int d);
 void aga_hdmi_monitor(int on);
@@ -21,6 +26,14 @@ static int frf_virtual_aga_picture_write(uint64_t far, int size, uint64_t raw)
 {
     if (far != 0xDFF1F2u || size != 2) return 0;
     uint32_t v = (uint32_t)raw & 0xffffu;
+#ifdef FRF_SNAP_DEV_CAPTURE
+    /* Diagnostic only; explicit request, no guest-memory restore. */
+    if(v==0x5CFDu){frf_snap_query=1;return 1;}
+    if(v==0x5CFEu){frf_snap_request_capture();return 1;}
+    if((v&0xFFE2u)==0x5C80u || (v&0xFFF2u)==0x5CA0u){
+        frf_snap_protocol_word(v);return 1;
+    }
+#endif
     if ((v & 0xFFC2u) == 0x58C0u) { aga_video_cut_data((int)((v & 1u) | ((v >> 1) & 0x1eu))); return 1; }
     if ((v & 0xFFF2u) == 0x5870u) { aga_video_cut_store((int)((v & 1u) | ((v >> 1) & 6u))); return 1; }
     if ((v & 0xFFF0u) == 0x5900u) { aga_video_set_zoom((int)(v & 7u)); aga_video_set_sharp((int)((v >> 3) & 1u)); return 1; }
@@ -423,13 +436,7 @@ extern uint32_t aga_chip_size;
 #define FRF_CIAA_TOD_HZ 50u
 #define FRF_CIAB_TOD_HZ 15600u
 
-struct frf_vcia {
-    uint8_t pra, prb, ddra, ddrb;
-    uint16_t ta, tb, la, lb;
-    uint32_t tod, alarm, tod_latch;
-    uint8_t sdr, icr, imask, cra, crb;
-    uint8_t tod_latched, tod_running;
-};
+#include "frf_snap_vcia.h"
 
 static struct frf_vcia frf_ciaa = {
     .pra = 0x00, .prb = 0xff, .ta = 0xffff, .tb = 0xffff,
@@ -858,6 +865,53 @@ void frf_vcia_service(void)
     frf_vcia_unlock();
 }
 
+#ifdef FRF_SNAP_DEV_CAPTURE
+int frf_vcia_snapshot_capture(struct frf_vcia_snapshot *dst)
+{
+    if(!dst)return 0;
+    frf_vcia_lock();
+    /* Avoid taking a state in the middle of the host keyboard wire protocol.
+       The pending physical input queue is not part of a WHDLoad game. */
+    int ok=!frf_kbd_tx_active&&!frf_kbd_wait_ack&&!frf_kbd_ack_active&&
+           frf_kbd_qr==frf_kbd_qw;
+    if(ok){
+        memset(dst,0,sizeof *dst);
+        dst->cia[0]=frf_ciaa;dst->cia[1]=frf_ciab;
+        dst->e_frac=frf_vcia_e_frac;dst->a_tod_frac=frf_vcia_a_tod_frac;
+        dst->b_tod_frac=frf_vcia_b_tod_frac;dst->freq=frf_cntfrq();
+        dst->overlay=overlay;
+        dst->takeover_pending=__atomic_load_n(&frf_ciab_takeover_pending,__ATOMIC_ACQUIRE);
+        ok=frf_vcia_snapshot_valid(dst,dst->freq);
+    }
+    frf_vcia_unlock();
+    return ok;
+}
+int frf_vcia_snapshot_restore_if_idle(const struct frf_vcia_snapshot *s)
+{
+    if(!frf_vcia_snapshot_valid(s,frf_cntfrq()))return 0;
+    frf_vcia_lock();
+    int ok=!overlay&&!frf_kbd_tx_active&&!frf_kbd_wait_ack&&!frf_kbd_ack_active&&
+           frf_kbd_qr==frf_kbd_qw&&
+           !__atomic_load_n(&frf_ciab_takeover_pending,__ATOMIC_ACQUIRE);
+    if(ok){
+        frf_ciaa=s->cia[0];frf_ciab=s->cia[1];
+        frf_vcia_e_frac=s->e_frac;frf_vcia_a_tod_frac=s->a_tod_frac;frf_vcia_b_tod_frac=s->b_tod_frac;
+        /* Paula INTREQ is restored by the chipset image, not re-raised here.
+           Core3 rebases its wall clock when the held transaction releases. */
+    }
+    frf_vcia_unlock();
+    return ok;
+}
+void frf_vcia_snapshot_rebase(uint64_t pause_ticks)
+{
+    frf_vcia_lock();
+    if(frf_vcia_last_tick)frf_vcia_last_tick+=pause_ticks;
+    if(frf_kbd_tx_active)frf_kbd_tx_done+=pause_ticks;
+    if(frf_kbd_ack_active)frf_kbd_ack_start+=pause_ticks;
+    if(frf_kbd_next_tick)frf_kbd_next_tick+=pause_ticks;
+    frf_vcia_unlock();
+}
+#endif
 static uint8_t frf_vcia_port_read_locked(struct frf_vcia *c, int is_a, unsigned port)
 {
     if (is_a && port == 0u) {
@@ -1436,6 +1490,14 @@ int SYSReadValFromAddr(uint64_t *value, uint64_t *value2, int size, uint64_t far
 #ifdef FRF_VIRTUAL_AGA
     if (frf_vcia_read(far, size, value)) return 1;
     if (far == 0xDFF1F2 && size == 2) {
+#ifdef FRF_SNAP_DEV_CAPTURE
+        if(frf_snap_query){
+            frf_snap_query=0;
+            int st=frf_snap_slot_status();
+            *value=frf_snap_status_word(st,frf_snap_slot_count());
+            return 1;
+        }
+#endif
         *value = (uint64_t)aga_disk_status();
         return 1;
     }
