@@ -7,7 +7,7 @@ struct R144MouseField {
     int32_t logical_min;
 };
 struct R144MouseLayout {
-    unsigned valid,id,has_id;
+    unsigned valid,id,has_id,bytes;
     struct R144MouseField button[3],x,y,wheel;
 };
 
@@ -66,7 +66,7 @@ static inline int frf_mouse_layout_parse(struct R144MouseLayout *layout,const ui
             case 1:logical_min=r144_sign(val,size*8u);break;
             case 2:logical_max=logical_min<0?r144_sign(val,size*8u):(int32_t)val;break;
             case 7:rsize=val;break;
-            case 8:rid=val&255u;break;
+            case 8:if(!val || val>255u)return 0;rid=val;break;
             case 9:rcount=val;break;
             case 10:
                 if(top>=4u)return 0;
@@ -94,7 +94,8 @@ static inline int frf_mouse_layout_parse(struct R144MouseLayout *layout,const ui
                     active_depth=depth; /* Mouse application */
             }else if(tag==12u){
                 if(active_depth==depth)active_depth=0u;
-                if(depth)--depth;
+                if(!depth)return 0;
+                --depth;
             }else if(tag==8u){
                 if(!rsize || rsize>32u || rcount>128u ||
                    (uint64_t)rsize*rcount>512u)return 0;
@@ -128,17 +129,19 @@ static inline int frf_mouse_layout_parse(struct R144MouseLayout *layout,const ui
             nusage=umin=umax=0u; /* Local HID usages expire at main item */
         }
     }
-    if(!m.valid || !m.x.valid || !m.y.valid || !m.wheel.valid ||
+    if(depth || top || !m.valid || !m.x.valid || !m.y.valid ||
        !m.button[0].valid || m.x.logical_min>=0 ||
-       m.y.logical_min>=0 || m.wheel.logical_min>=0)
+       m.y.logical_min>=0 || (m.wheel.valid && m.wheel.logical_min>=0))
         return 0;
+    m.bytes=(offsets[m.id]+7u)/8u;
+    if(!m.bytes || m.bytes>64u)return 0;
     *layout=m;
     return 1;
 }
 static inline int frf_mouse_layout_decode(const struct R144MouseLayout *m,const uint8_t *bytes,unsigned len,
                                     uint8_t normalized[4])
 {
-    if(!m || !m->valid || !bytes || !len || !normalized)return 0;
+    if(!m || !m->valid || !bytes || len!=m->bytes || !normalized)return 0;
     if(m->has_id && bytes[0]!=m->id)return 0;
     const struct R144MouseField *fields[6]={
         &m->button[0],&m->button[1],&m->button[2],&m->x,&m->y,&m->wheel
@@ -167,53 +170,13 @@ static inline int frf_mouse_layout_decode(const struct R144MouseLayout *m,const 
     normalized[3]=(uint8_t)(int8_t)wheel;
     return 1;
 }
-/* R146-M3825: observed actual Studio Main device 0000:3825 (Nov 24).
- * HID Report ID 1, three button bits, X/Y as packed signed 12-bit
- * relative values, and 8-bit signed wheel: six bytes on the wire.
- *
- * The R145 boot-protocol fallback intentionally keeps every OTHER
- * mouse untouched. Never switch on VID/PID alone: verify the full live
- * descriptor and the decoder's exact expected bit mapping first.
- * A different clone reusing vendor 0000/product 3825 stays on boot. */
-static inline int frf_mouse_layout_3825(struct R144MouseLayout *layout,
-       uint32_t vid,uint32_t pid,const uint8_t *desc,unsigned len)
-{
-    static const uint8_t exact_desc[66]={
-        0x05u, 0x01u, 0x09u, 0x02u, 0xa1u, 0x01u, 0x85u, 0x01u, 0x09u, 0x01u, 0xa1u, 0x00u,
-        0x05u, 0x09u, 0x19u, 0x01u, 0x29u, 0x03u, 0x15u, 0x00u, 0x25u, 0x01u, 0x95u, 0x03u,
-        0x75u, 0x01u, 0x81u, 0x02u, 0x95u, 0x01u, 0x75u, 0x05u, 0x81u, 0x01u, 0x05u, 0x01u,
-        0x09u, 0x30u, 0x09u, 0x31u, 0x16u, 0x00u, 0xf8u, 0x26u, 0xffu, 0x07u, 0x75u, 0x0cu,
-        0x95u, 0x02u, 0x81u, 0x06u, 0x09u, 0x38u, 0x15u, 0x81u, 0x25u, 0x7fu, 0x75u, 0x08u,
-        0x95u, 0x01u, 0x81u, 0x06u, 0xc0u, 0xc0u
-    };
-    if(vid!=0u || pid!=0x3825u || !desc ||
-       len!=sizeof exact_desc)return 0;
-    for(unsigned i=0;i<sizeof exact_desc;i++)
-        if(desc[i]!=exact_desc[i])return 0;
-    if(!frf_mouse_layout_parse(layout,desc,len))return 0;
-    /* Synthetic Report ID 1, L+R, X+25, Y-13, wheel +1;
-       X/Y packed as 0xff3019 (little-endian 24-bit). */
-    static const uint8_t probe[6]={1u,3u,0x19u,0x30u,0xffu,1u};
-    uint8_t n[4]={0u};
-    return frf_mouse_layout_decode(layout,probe,sizeof probe,n) &&
-           n[0]==3u && (int8_t)n[1]==25 && (int8_t)n[2]==-13 &&
-           (int8_t)n[3]==1;
-}
-
-/* Report protocol is allowed only for a proven simple relative layout,
- * or the exact packed 3825 device descriptor. Unknown receivers stay
- * in boot mode, avoiding regression of movement/clicks. */
+/* A valid relative mouse descriptor is sufficient, independent of VID/PID.
+ * Never infer report offsets from the receiver brand or a pressed button. */
 static inline int frf_mouse_layout_report_ok(struct R144MouseLayout *m,
     uint32_t vid,uint32_t pid,const uint8_t *desc,unsigned len)
 {
-    if(frf_mouse_layout_3825(m,vid,pid,desc,len))return 1;
-    if(!frf_mouse_layout_parse(m,desc,len))return 0;
-    if(m->has_id || m->x.bit!=8 || m->y.bit!=16 ||
-       m->wheel.bit!=24 || m->x.size!=8 || m->y.size!=8 ||
-       m->wheel.size!=8)return 0;
-    for(unsigned i=0;i<3;i++)
-        if(m->button[i].valid && (m->button[i].bit!=i || m->button[i].size!=1))return 0;
-    return 1;
+    (void)vid;(void)pid;
+    return frf_mouse_layout_parse(m,desc,len);
 }
 /* Mode is the confirmed USB SET_PROTOCOL result, not descriptor ID.
  * Boot mode never consumes a report-ID byte. */
@@ -221,6 +184,8 @@ static inline int frf_mouse_decode(const struct R144MouseLayout *m,int report,
     const uint8_t *p,unsigned len,uint8_t out[4])
 {
     if(report)return frf_mouse_layout_decode(m,p,len,out);
+    if(m && m->valid && len==m->bytes && len>4u)
+        return frf_mouse_layout_decode(m,p,len,out);
     if(!p || (len!=3 && len!=4))return 0;
     out[0]=p[0]&7;out[1]=p[1];out[2]=p[2];out[3]=len==4?p[3]:0;
     return 1;
