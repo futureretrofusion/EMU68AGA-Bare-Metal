@@ -251,7 +251,12 @@ static void draw_logo_rgb(uint32_t start_x, uint32_t start_y, uint32_t scale)
  * CPU0/CPU1 callbacks may race during boot; a nonblocking lock protects
  * rectangle drawing and keeps USB callbacks responsive.
  */
+#define FRF_PI3_RELEASE_VERSION "1.123-1P"
+#define FRF_PI3_RELEASE_TITLE "FRF EMU68AGA Bare Metal v" FRF_PI3_RELEASE_VERSION
 static volatile uint32_t post_flags;
+static uint64_t post_start_tick;
+static volatile uint32_t post_times[6];
+static volatile uint32_t post_time_valid;
 static volatile uint32_t post_lock, post_stop;
 static volatile uint32_t post_kb=~0u, post_ms=~0u, post_gp=~0u, post_storage=~0u;
 static volatile uint32_t post_rx, post_bad, post_err, post_id, post_len;
@@ -357,6 +362,81 @@ static volatile uint32_t native_usb_live[16];
 
 #endif
 #define FRF_RELEASE_COMPACT_POST 1
+#if defined(FRF_USB_NATIVE_DWC2) && defined(FRF_USB_TINYUSB)
+static volatile uint32_t post_usb_summary[11];
+int frf_post_pi3_active(void){return !__atomic_load_n(&post_stop,__ATOMIC_ACQUIRE);}
+void frf_post_pi3_summary(const uint32_t *a)
+{
+    if(__atomic_load_n(&post_stop,__ATOMIC_ACQUIRE))return;
+    for(unsigned i=0;i<11;i++)__atomic_store_n(&post_usb_summary[i],a[i],__ATOMIC_RELAXED);
+}
+static void post_pair(unsigned x,unsigned y,const char *label,unsigned v)
+{
+    post_text(x,y,label,0xffffu);
+    post_dec(x+104,y,v%100u,2,v?0x07e0u:0xffc0u);
+}
+static void post_value(unsigned x,unsigned y,const char *label,unsigned v)
+{
+    post_text(x,y,label,0xffffu);
+    post_hex(x+168,y,v,8,0x07ffu);
+}
+static void post_expanded(uint32_t flags)
+{
+    const unsigned w=328,h=578,x=fb_width-w-18,y=18;
+    const uint16_t white=0xffffu,green=0x07e0u,amber=0xffc0u,cyan=0x07ffu;
+    unsigned a[11]; for(unsigned i=0;i<11;i++)a[i]=__atomic_load_n(&post_usb_summary[i],__ATOMIC_RELAXED);
+    unsigned ns=__atomic_load_n(&native_usb_stage,__ATOMIC_ACQUIRE);
+    unsigned nr=__atomic_load_n(&native_usb_rc,__ATOMIC_ACQUIRE);
+    post_rect(x,y,w,h,0);
+    post_rect(x,y,w,2,cyan);post_rect(x,y+h-2,w,2,cyan);
+    post_rect(x,y,2,h,cyan);post_rect(x+w-2,y,2,h,cyan);
+    post_text(x+12,y+8,"EMU68AGA POST " __DATE__,white);
+    post_text(x+12,y+28,"FRF v" FRF_PI3_RELEASE_VERSION " / PI 3",green);
+    post_text(x+12,y+48,"AGA-STORM 1.123-1 PARTIAL",amber);
+    post_text(x+12,y+68,"DWC2 / TINYUSB / CORE 1",cyan);
+    post_rect(x+12,y+90,w-24,1,0x8410u);
+    post_row(x+12,y+98,"AGA VIDEO",flags&2?"READY":"WAIT",flags&2?green:amber);
+    post_row(x+12,y+118,"ROM + MEMORY",flags&4?"READY":"WAIT",flags&4?green:amber);
+    post_row(x+12,y+138,"USB HOST",nr?"ERROR":ns>=8?"HID READY":ns>=7?"HID FOUND":"SCANNING",nr?amber:ns>=7?green:amber);
+    post_pair(x+12,y+160,"KEYBOARD:",a[0]);post_pair(x+168,y+160,"MOUSE:",a[1]);
+    post_pair(x+12,y+180,"GAMEPAD:",a[2]);post_pair(x+168,y+180,"HID:",a[3]);
+    post_pair(x+12,y+200,"DEV MOUNTS:",a[4]);post_pair(x+168,y+200,"HUB SEEN:",a[5]);
+    post_pair(x+12,y+220,"USB STAGE:",ns);post_pair(x+168,y+220,"CORE1:",native_usb_cpu1_seen);
+    post_value(x+12,y+240,"DWC2 RC:",nr);
+    post_value(x+12,y+260,"ROOT HPRT:",a[6]);
+    post_value(x+12,y+280,"DMA AHB:",native_usb_ahb_config);
+    post_value(x+12,y+300,"STAGE DETAIL:",native_usb_detail);
+    post_value(x+12,y+320,"STAGE AUX:",native_usb_aux);
+    post_rect(x+12,y+342,w-24,1,0x8410u);
+    post_pair(x+12,y+350,"MSC MOUNT:",a[7]);post_pair(x+168,y+350,"ENUM ERR:",a[8]);
+    post_value(x+12,y+370,"MSC BLOCKS:",a[9]);
+    post_value(x+12,y+390,"LAST USB VIDPID:",a[10]);
+    post_text(x+12,y+410,"MOUSE VIDPID:",white);
+    uint32_t mid=0,e=0,len=0,mode=0,wr=0,wn=0;
+    extern void frf_tinyusb_mouse_identity_stats(uint32_t*,uint32_t*);
+    extern void frf_tinyusb_mouse_packet_stats(uint32_t*,uint32_t*);
+    extern void frf_tinyusb_mouse_wheel_stats(uint32_t*,uint32_t*);
+    frf_tinyusb_mouse_identity_stats(&mid,&e);
+    frf_tinyusb_mouse_packet_stats(&len,&mode);
+    frf_tinyusb_mouse_wheel_stats(&wr,&wn);
+    post_hex(x+180,y+410,mid,8,cyan);
+    post_text(x+12,y+430,"MOUSE MODE:",white);
+    post_text(x+116,y+430,mode?"REPORT":"BOOT",cyan);
+    post_text(x+196,y+430,"LEN:",white);post_dec(x+236,y+430,len%100,2,cyan);
+    post_text(x+12,y+450,"WHEEL EVENTS:",white);post_dec(x+180,y+450,wn%100000,5,cyan);
+    post_value(x+12,y+470,"PAD RX:",native_usb_link[9]);
+    post_value(x+12,y+490,"VENDOR VIDPID:",native_vendor_id);
+    post_rect(x+12,y+512,w-24,1,0x8410u);
+    post_text(x+12,y+520,"BOOT TIME FROM SPLASH (MS)",cyan);
+    post_text(x+12,y+540,"USB GATE:",white);
+    if(post_time_valid&(1u<<3))post_dec(x+104,y+540,post_times[3],6,green);
+    else post_text(x+104,y+540,"WAIT",amber);
+    post_text(x+168,y+540,"HANDOFF:",white);
+    if(post_time_valid&(1u<<5))post_dec(x+240,y+540,post_times[5],6,green);
+    else post_text(x+240,y+540,"WAIT",amber);
+    post_text(x+12,y+558,flags&(1u<<5)?"68K HANDOFF":"BOOT IN PROGRESS",green);
+}
+#endif
 
 static void frf_post_draw(void)
 {
@@ -365,6 +445,16 @@ static void frf_post_draw(void)
         fb_height<246u) return;
     if (__atomic_exchange_n(&post_lock,1u,__ATOMIC_ACQUIRE)) return;
 
+    if (__atomic_load_n(&post_stop,__ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&post_lock,0u,__ATOMIC_RELEASE);return;
+    }
+#if defined(FRF_USB_NATIVE_DWC2) && defined(FRF_USB_TINYUSB) && !defined(FRF_USB_DIAG_HOLD)
+    if(fb_width>=360u && fb_height>=610u) {
+        post_expanded(__atomic_load_n(&post_flags,__ATOMIC_ACQUIRE));
+        __asm__ volatile("dsb ishst" ::: "memory");
+        __atomic_store_n(&post_lock,0u,__ATOMIC_RELEASE);return;
+    }
+#endif
     const uint32_t w=310u, h=227u, x=fb_width-w-12u, y=12u;
     const uint16_t white=0xe71cu, green=0x27e4u, amber=0xfd40u, cyan=0x3e19u;
     const uint32_t flags=__atomic_load_n(&post_flags,__ATOMIC_ACQUIRE);
@@ -380,9 +470,9 @@ static void frf_post_draw(void)
 #ifdef FRF_USB_NATIVE_DWC2
 #ifdef FRF_USB_TINYUSB
 #ifdef FRF_USB_DIAG_HOLD
-    post_text(x+10,y+25,"FRF 1.123-1P / RC22",cyan);
+    post_text(x+10,y+25,"FRF " FRF_PI3_RELEASE_VERSION,cyan);
 #else
-    post_text(x+10,y+25,"FRF 1.123-1P / RC22",cyan);
+    post_text(x+10,y+25,"FRF " FRF_PI3_RELEASE_VERSION,cyan);
 #endif
 #else
     post_text(x+10,y+25,"NATIVE USB V2 / CORE1",cyan);
@@ -875,10 +965,23 @@ void frf_post_pad_sample(unsigned rx,unsigned bad,unsigned err,
 void frf_boot_stage(unsigned stage)
 {
     if (stage<1u || stage>10u || __atomic_load_n(&post_stop,__ATOMIC_ACQUIRE)) return;
+    if(stage<=5u){
+        uint64_t now,hz;
+        __asm__ volatile("mrs %0, CNTVCT_EL0":"=r"(now));
+        __asm__ volatile("mrs %0, CNTFRQ_EL0":"=r"(hz));
+        if(stage==1u)post_start_tick=now;
+        if(post_start_tick && hz && now>=post_start_tick){
+            post_times[stage]=(uint32_t)((now-post_start_tick)*1000u/hz);
+            __atomic_fetch_or(&post_time_valid,1u<<stage,__ATOMIC_RELEASE);
+        }
+    }
     __atomic_fetch_or(&post_flags,1u<<stage,__ATOMIC_ACQ_REL);
     frf_post_draw();
     /* Stop all CPU1 framebuffer writes before Amiga owns video memory. */
-    if (stage==5u) __atomic_store_n(&post_stop,1u,__ATOMIC_RELEASE);
+    if (stage==5u) {
+        __atomic_store_n(&post_stop,1u,__ATOMIC_RELEASE);
+        while(__atomic_load_n(&post_lock,__ATOMIC_ACQUIRE)) __asm__ volatile("yield");
+    }
 }
 
 void display_logo()
@@ -923,7 +1026,7 @@ void display_logo()
 
     /* Calculate text coordinate for version string */
     text_y = (fb_height - 16 - 5) / 16;
-    text_x = (fb_width - strlen("FRF EMU68AGA Bare Metal v1.123-1P RC22") * 8 - 1) / 8;
+    text_x = (fb_width - strlen(FRF_PI3_RELEASE_TITLE) * 8 - 1) / 8;
 
 #if defined(PISTORM_ANY_MODEL)
     struct EmuLogo *pistormlogo = rle_decode(logo_pistorm, logo_pistorm_len);
@@ -1045,7 +1148,7 @@ void display_logo()
 #endif
 #endif
     /* Print EMu68 version number and git sha. */
-    kprintf_pc(__putc, NULL, "FRF EMU68AGA Bare Metal v1.123-1P RC22");
+    kprintf_pc(__putc, NULL, FRF_PI3_RELEASE_TITLE);
     
     /* Reset test coordinates for further text printing (e.g. buptest) */
     text_x = 0;

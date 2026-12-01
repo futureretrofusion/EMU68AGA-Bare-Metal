@@ -111,6 +111,20 @@ void* tusb_app_virt_to_phys(void *virtual_address)
 }
 static volatile uint32_t frf_usb_hid_keyboard,frf_usb_hid_mouse,frf_usb_storage;
 static volatile uint32_t frf_usb_hid_interfaces;
+static uint32_t post_hub_seen,post_last_vidpid;
+static uint32_t post_hub_addresses;
+void tuh_enum_descriptor_device_cb(uint8_t addr,const tusb_desc_device_t *d)
+{
+    const uint8_t *b=(const uint8_t*)d;
+    if(!b || b[0]!=18u || b[1]!=1u)return;
+    post_last_vidpid=((uint32_t)b[8]<<16)|((uint32_t)b[9]<<24)|b[10]|((uint32_t)b[11]<<8);
+    if(b[4]==9u && addr<32u && !(post_hub_addresses&(1u<<addr))){
+        post_hub_addresses|=1u<<addr;++post_hub_seen;
+    }
+}
+extern int frf_post_pi3_active(void);
+extern void frf_post_pi3_summary(const uint32_t*);
+static void frf_post_pi3_live(uint32_t port);
 static volatile uint32_t frf_r40a_hid_desc_length;
 uint32_t frf_r40a_hid_desc_len(void){return frf_r40a_hid_desc_length;}
 static volatile uint32_t frf_enum_failed_xfers; /* tracked from USB enumeration callbacks */
@@ -694,6 +708,14 @@ static uint32_t pi3_dwc2_read(unsigned offset)
     __asm__ volatile("dmb oshld" ::: "memory");
     return __builtin_bswap32(raw);
 }
+static void frf_post_pi3_live(uint32_t port)
+{
+    const uint32_t a[11]={frf_usb_hid_keyboard,frf_usb_hid_mouse,
+        frf_tinyusb_gamepad_count(),frf_usb_hid_interfaces,frf_usb_enumerations,
+        post_hub_seen,port,frf_tinyusb_msc_devices(),frf_enum_failed_xfers,
+        frf_tinyusb_msc_capacity(),post_last_vidpid};
+    frf_post_pi3_summary(a);
+}
 void frf_tinyusb_host_main(void)
 {
     /* Dump actual Synopsys ID and GHWCFG2 before changing the core. */
@@ -828,6 +850,7 @@ void frf_tinyusb_host_main(void)
                 frf_tinyusb_gamepad_reports(),
                 dy_ok,g[0],g[1],g[2],g[3]
             };
+            if(frf_post_pi3_active())frf_post_pi3_live(pi3_dwc2_read(0x440u));
             frf_post_native_usb_input_trace(input_link,15u);
             uint32_t probe[7]={0};
             frf_tinyusb_vendor_probe_snapshot(probe);
@@ -923,6 +946,7 @@ void frf_tinyusb_host_main(void)
             uint32_t transfer_failure =
                    (frf_enum_fail_state & 0xffffu)<<16 |
                    (frf_enum_fail_result & 0xffffu);
+            frf_post_pi3_live(port);
             frf_post_native_usb_stage(8,mounted?0:fail_rc,
                           mounted?mounted:
                             (fail_rc==-10 ? transfer_failure :
