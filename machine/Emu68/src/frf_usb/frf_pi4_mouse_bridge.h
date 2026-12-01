@@ -114,6 +114,7 @@ static inline int frf_native_usb_mouse_set_descriptor_for(struct R144MouseLayout
                         if(page==1u && usage==0x31u)f=&m.y;
                         if(page==1u && usage==0x38u)f=&m.wheel;
                         if(f && !f->valid && rsize<=16u &&
+                           (page!=1u || (val&4u)) &&
                            (!m.valid || m.id==rid)){
                             f->bit=base+k*rsize;
                             f->size=rsize;
@@ -222,6 +223,21 @@ static inline int frf_mouse_device_identity(const uint8_t *d,unsigned n,
     *vid=(uint16_t)((unsigned)d[8]|((unsigned)d[9]<<8));
     *pid=(uint16_t)((unsigned)d[10]|((unsigned)d[11]<<8));
     return 1;
+}
+/* Pi4 uses the actual descriptor to normalize wheel-capable reports.
+ * Permit other relative mice, never use VID/PID as the sole gate. */
+static inline int frf_mouse_report_ready(struct R144MouseLayout *m,
+                                         const uint8_t *desc,unsigned len)
+{
+    return frf_native_usb_mouse_set_descriptor_for(m,desc,len);
+}
+static inline int frf_mouse_boot_wheel(const struct R144MouseLayout *m,
+                                      const uint8_t *data,unsigned len)
+{
+    /* Do not confuse ID+buttons+X+Y with buttons+X+Y+wheel. */
+    if(!data || len<4u || (data[0]&0xf8u))return 0;
+    if(m && m->valid && m->has_id && data[0]==m->id)return 0;
+    return (int)(int8_t)data[3];
 }
 static inline uint8_t frf_wheel_key(int delta){return delta>0?0x7b:0x7a;}
 

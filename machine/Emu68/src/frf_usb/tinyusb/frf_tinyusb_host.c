@@ -435,7 +435,10 @@ void tuh_hid_mount_cb(uint8_t addr,uint8_t idx,
             int identity=tuh_descriptor_get_device_local(addr,&dev) &&
                 frf_mouse_device_identity((const uint8_t*)&dev,sizeof dev,&vid,&pid);
             if(!identity)identity=tuh_vid_pid_get(addr,&vid,&pid);
-            m->eligible=identity && frf_native_usb_mouse_3825_report_ready_for(&m->layout,vid,pid,descriptor,descriptor_len);
+            /* Preserve exact Pi4 opt-in, but use the same validated relative
+               descriptor decoder for other wheel-capable boot mice. */
+            m->eligible=(identity && frf_native_usb_mouse_3825_report_ready_for(&m->layout,vid,pid,descriptor,descriptor_len)) ||
+                        frf_mouse_report_ready(&m->layout,descriptor,descriptor_len);
             __atomic_store_n(&mouse_vidpid,((uint32_t)vid<<16)|pid,__ATOMIC_RELAXED);
             __atomic_store_n(&mouse_eligible,m->eligible,__ATOMIC_RELAXED);
             if(m->eligible && tuh_hid_get_protocol(addr,idx)==HID_PROTOCOL_REPORT) {
@@ -444,7 +447,7 @@ void tuh_hid_mount_cb(uint8_t addr,uint8_t idx,
             } else __atomic_store_n(&mouse_mode,0,__ATOMIC_RELAXED);
             if(!m->eligible && frf_native_usb_mouse_set_descriptor_for(&m->layout,descriptor,descriptor_len))
                 m->passive=frf_mouse_passive_layout(&m->layout);
-            kprintf("[RC21-MOUSE] VID:PID=%04x:%04x desc=%u exact=%u passive=%u\n",vid,pid,descriptor_len,m->eligible,m->passive);
+            kprintf("[RC22-MOUSE] VID:PID=%04x:%04x desc=%u exact=%u passive=%u\n",vid,pid,descriptor_len,m->eligible,m->passive);
         }
     }
     const uint32_t pad_before=frf_tinyusb_gamepad_count();
@@ -634,7 +637,7 @@ void tuh_hid_report_received_cb(uint8_t addr,uint8_t idx,
         const unsigned wire_len=len;
         __atomic_store_n(&mouse_last_len,wire_len,__ATOMIC_RELAXED);
         if(m && m->mode) {
-            if(wire_len!=6u || !frf_native_usb_mouse_decode_for(&m->layout,data,len,normal)) {
+            if(!frf_native_usb_mouse_decode_for(&m->layout,data,len,normal)) {
                 if(m->bad<2u)++m->bad;
                 if(m->bad>=2u) {
                     m->pending=1;
@@ -653,8 +656,8 @@ void tuh_hid_report_received_cb(uint8_t addr,uint8_t idx,
         frf_usb_mouse_seen=1;
         frf_usb_mouse_buttons=buttons;
         frf_usb_reports++;
-        if(m && (m->mode || (m->passive && wire_len==4u)))
-            mouse_wheel((int)(int8_t)data[3]);
+        if(m && m->mode) mouse_wheel((int)(int8_t)data[3]);
+        else mouse_wheel(frf_mouse_boot_wheel(m?&m->layout:0,data,wire_len));
         if(m && m->eligible && m->tried<3u && !m->mode &&
            tuh_hid_get_protocol(addr,idx)==HID_PROTOCOL_BOOT) {
             ++m->tried;m->pending=1;
