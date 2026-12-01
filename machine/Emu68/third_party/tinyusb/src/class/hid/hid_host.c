@@ -633,11 +633,9 @@ static void process_set_config(tuh_xfer_t* xfer) {
 
     case CONFIG_COMPLETE: {
       const uint8_t *desc_report = usbh_get_enum_buf();
-      uint16_t desc_len = 0;
-      if (xfer->result == XFER_RESULT_SUCCESS &&
-          xfer->actual_len <= tu_le16toh(xfer->setup->wLength))
-        desc_len = (uint16_t)xfer->actual_len;
-      config_driver_mount_complete(daddr, idx, desc_len ? desc_report : NULL, desc_len);
+      const uint16_t desc_len    = tu_le16toh(xfer->setup->wLength);
+
+      config_driver_mount_complete(daddr, idx, desc_report, desc_len);
       break;
     }
 
