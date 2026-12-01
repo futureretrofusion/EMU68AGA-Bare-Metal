@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include "tusb.h"
 #include "../frf_usb_mass.h"
+#include "../frf_pi4_mouse_bridge.h"
 #include "../frf_r22_input_diag.h"
 #include "frf_r23_keyboard_guard.h"
 
@@ -119,6 +120,38 @@ uint32_t tusb_time_millis_api(void);
    so an early missed transfer could leave PAD=0 until an unrelated button
    event. Callback resubmission is still preferred; this only repairs idle
    interfaces and never submits an endpoint that is busy. */
+/* RC20: RC19 boot handling remains unchanged for all unknown mice.
+ * The exact Pi4 R146 3825 device may try report mode once after its
+ * first successful boot packet, outside enumeration and IN transfer.
+ * Failed report mode falls back to boot and is not retried until mount. */
+struct frf_mouse_bridge {
+    struct R144MouseLayout layout;
+    uint8_t eligible,passive,tried,pending,mode,bad;
+};
+static struct frf_mouse_bridge mouse_bridge[17][8];
+static struct frf_mouse_bridge *mouse_state(uint8_t a,uint8_t i)
+{ return a && a<=16u && i<8u ? &mouse_bridge[a][i] : 0; }
+static volatile uint32_t mouse_wheel_reports,mouse_wheel_notches,mouse_last_len,mouse_mode;
+extern int frf_vcia_wheel_pair(uint8_t code);
+static void mouse_wheel(int delta)
+{
+    if(!delta)return;
+    __atomic_add_fetch(&mouse_wheel_reports,1,__ATOMIC_RELAXED);
+    unsigned n=(unsigned)(delta<0?-delta:delta);
+    if(n>8)n=8;
+    while(n-- && frf_vcia_wheel_pair(frf_wheel_key(delta)))
+        __atomic_add_fetch(&mouse_wheel_notches,1,__ATOMIC_RELAXED);
+}
+void frf_tinyusb_mouse_wheel_stats(uint32_t *reports,uint32_t *notches)
+{
+    if(reports)*reports=__atomic_load_n(&mouse_wheel_reports,__ATOMIC_RELAXED);
+    if(notches)*notches=__atomic_load_n(&mouse_wheel_notches,__ATOMIC_RELAXED);
+}
+void frf_tinyusb_mouse_packet_stats(uint32_t *len,uint32_t *mode)
+{
+    *len=__atomic_load_n(&mouse_last_len,__ATOMIC_RELAXED);
+    *mode=__atomic_load_n(&mouse_mode,__ATOMIC_RELAXED);
+}
 #define FRF_HID_WATCH_SLOTS 16u
 static struct {
     uint8_t addr,idx;
@@ -150,6 +183,8 @@ static void frf_hid_watch_retry(void) {
         const uint8_t idx=frf_hid_watch[i].idx;
         if(!addr || (int32_t)(now-frf_hid_watch[i].due_ms)<0)continue;
         frf_hid_watch[i].due_ms=now+25u;
+        struct frf_mouse_bridge *m=mouse_state(addr,idx);
+        if(m && m->pending)continue;
         if(!tuh_hid_receive_ready(addr,idx))continue;
         ++frf_hid_retry_attempts;
         if(tuh_hid_receive_report(addr,idx))++frf_hid_retry_ok;
@@ -383,6 +418,18 @@ void tuh_hid_mount_cb(uint8_t addr,uint8_t idx,
 {
     (void)descriptor;(void)descriptor_len;
     const uint8_t protocol=tuh_hid_interface_protocol(addr,idx);
+    struct frf_mouse_bridge *m=mouse_state(addr,idx);
+    if(m) {
+        *m=(struct frf_mouse_bridge){0};
+        if(protocol==HID_ITF_PROTOCOL_MOUSE) {
+            uint16_t vid=0,pid=0;
+            (void)tuh_vid_pid_get(addr,&vid,&pid);
+            m->eligible=frf_native_usb_mouse_3825_report_ready_for(&m->layout,vid,pid,descriptor,descriptor_len);
+            if(!m->eligible && frf_native_usb_mouse_set_descriptor_for(&m->layout,descriptor,descriptor_len))
+                m->passive=frf_mouse_passive_layout(&m->layout);
+            kprintf("[RC20-MOUSE] VID:PID=%04x:%04x desc=%u exact=%u passive=%u\n",vid,pid,descriptor_len,m->eligible,m->passive);
+        }
+    }
     const uint32_t pad_before=frf_tinyusb_gamepad_count();
     frf_tinyusb_pad_mount(addr,idx,descriptor,descriptor_len);
     uint16_t pad_vid=0,pad_pid=0;
@@ -428,6 +475,16 @@ void tuh_hid_mount_cb(uint8_t addr,uint8_t idx,
     frf_hid_watch_mount(addr,idx);
     (void)tuh_hid_receive_report(addr,idx);
 }
+void tuh_hid_set_protocol_complete_cb(uint8_t addr,uint8_t idx,uint8_t protocol)
+{
+    struct frf_mouse_bridge *m=mouse_state(addr,idx);
+    if(!m || !m->pending)return;
+    m->pending=0;
+    m->mode=(protocol==HID_PROTOCOL_REPORT);
+    m->bad=0;
+    __atomic_store_n(&mouse_mode,m->mode,__ATOMIC_RELAXED);
+    (void)tuh_hid_receive_report(addr,idx);
+}
 void tuh_hid_get_report_complete_cb(uint8_t a,uint8_t idx,uint8_t id,uint8_t type,uint16_t len)
 {
     (void)id;
@@ -440,6 +497,8 @@ void tuh_hid_get_report_complete_cb(uint8_t a,uint8_t idx,uint8_t id,uint8_t typ
 void tuh_hid_umount_cb(uint8_t addr,uint8_t idx)
 {
     frf_hid_watch_unmount(addr,idx);
+    struct frf_mouse_bridge *m=mouse_state(addr,idx);
+    if(m)*m=(struct frf_mouse_bridge){0};
     if(frf_r23_keyboard_last_mount==(((uint32_t)addr<<16)|idx)) {
         frf_native_usb_keyboard_force_release();
         frf_r23_keyboard_last_mount=0u;
@@ -551,13 +610,40 @@ void tuh_hid_report_received_cb(uint8_t addr,uint8_t idx,
         } else {
             ++frf_r23_malformed_kbd;
         }
-    } else if(protocol==HID_ITF_PROTOCOL_MOUSE && len>=3u) {
+    } else if(protocol==HID_ITF_PROTOCOL_MOUSE && (len>=3u ||
+              (mouse_state(addr,idx) && mouse_state(addr,idx)->mode))) {
+        struct frf_mouse_bridge *m=mouse_state(addr,idx);
+        uint8_t normal[4];
+        const unsigned wire_len=len;
+        __atomic_store_n(&mouse_last_len,wire_len,__ATOMIC_RELAXED);
+        if(m && m->mode) {
+            if(wire_len!=6u || !frf_native_usb_mouse_decode_for(&m->layout,data,len,normal)) {
+                if(m->bad<2u)++m->bad;
+                if(m->bad>=2u) {
+                    m->pending=1;
+                    if(tuh_hid_set_protocol(addr,idx,HID_PROTOCOL_BOOT))return;
+                    m->pending=0;
+                }
+                (void)tuh_hid_receive_report(addr,idx);
+                return;
+            }
+            m->bad=0;
+            data=normal;len=4u;
+        }
         uint8_t buttons=data[0];
         aga_virtual_mouse_update((int)(int8_t)data[1],
                                  (int)(int8_t)data[2],buttons & 7u);
         frf_usb_mouse_seen=1;
         frf_usb_mouse_buttons=buttons;
         frf_usb_reports++;
+        if(m && (m->mode || (m->passive && wire_len==4u)))
+            mouse_wheel((int)(int8_t)data[3]);
+        if(m && m->eligible && !m->tried && !m->mode &&
+           tuh_hid_get_protocol(addr,idx)==HID_PROTOCOL_BOOT) {
+            m->tried=1;m->pending=1;
+            if(tuh_hid_set_protocol(addr,idx,HID_PROTOCOL_REPORT))return;
+            m->pending=0;
+        }
     }
     /* Generic Desktop Gamepad/Joystick report interfaces, independent
        of keyboard/mouse boot protocol. */

@@ -2168,9 +2168,10 @@ static void hud_sample(void)
  * backend has no report parser). Missing symbols must not break its link. */
 extern void frf_tinyusb_mouse_wheel_stats(uint32_t*,uint32_t*)
     __attribute__((weak));
+extern void frf_tinyusb_mouse_packet_stats(uint32_t*,uint32_t*) __attribute__((weak));
 static void hud_draw(const struct osd_fb *f)
 {
-    char t[32], *p = t;
+    char t[48], *p = t;
     if (hud_temp >= 0) { p = osd_num(p, hud_temp); *p++ = 'C'; *p++ = ' '; }
     if (hud_fps >= 0) { p = osd_num(p, hud_fps); *p++ = 'F'; *p++ = 'P'; *p++ = 'S'; }
     if (frf_tinyusb_mouse_wheel_stats) {
@@ -2178,6 +2179,11 @@ static void hud_draw(const struct osd_fb *f)
         frf_tinyusb_mouse_wheel_stats(&reports,&notches);
         *p++=' '; *p++='W';
         p=osd_num(p,(int)(notches%100000u));
+    }
+    if(frf_tinyusb_mouse_packet_stats) {
+        uint32_t len=0,mode=0;
+        frf_tinyusb_mouse_packet_stats(&len,&mode);
+        *p++=' ';*p++=mode?'R':'B';p=osd_num(p,(int)(len%100u));
     }
     *p = 0;
     if (!t[0]) return;
