@@ -211,6 +211,18 @@ static inline int frf_mouse_passive_layout(const struct R144MouseLayout *m)
         if(m->button[i].valid && (m->button[i].bit!=i || m->button[i].size!=1))return 0;
     return 1;
 }
+/* The cached USB device descriptor is the wire-format descriptor.
+ * TinyUSB's public VID/PID accessor rejects idVendor==0, hiding genuine
+ * 0000:3825 devices. Use the cached descriptor at HID mount instead.
+ * Explicit byte decoding is independent of the big-endian ARM build. */
+static inline int frf_mouse_device_identity(const uint8_t *d,unsigned n,
+                                             uint16_t *vid,uint16_t *pid)
+{
+    if(!d || n!=18u || d[0]!=18u || d[1]!=1u || !d[17])return 0;
+    *vid=(uint16_t)((unsigned)d[8]|((unsigned)d[9]<<8));
+    *pid=(uint16_t)((unsigned)d[10]|((unsigned)d[11]<<8));
+    return 1;
+}
 static inline uint8_t frf_wheel_key(int delta){return delta>0?0x7b:0x7a;}
 
 #endif

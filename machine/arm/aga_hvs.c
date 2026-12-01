@@ -2169,6 +2169,7 @@ static void hud_sample(void)
 extern void frf_tinyusb_mouse_wheel_stats(uint32_t*,uint32_t*)
     __attribute__((weak));
 extern void frf_tinyusb_mouse_packet_stats(uint32_t*,uint32_t*) __attribute__((weak));
+extern void frf_tinyusb_mouse_identity_stats(uint32_t*,uint32_t*) __attribute__((weak));
 static void hud_draw(const struct osd_fb *f)
 {
     char t[48], *p = t;
@@ -2184,6 +2185,14 @@ static void hud_draw(const struct osd_fb *f)
         uint32_t len=0,mode=0;
         frf_tinyusb_mouse_packet_stats(&len,&mode);
         *p++=' ';*p++=mode?'R':'B';p=osd_num(p,(int)(len%100u));
+    }
+    if(frf_tinyusb_mouse_identity_stats) {
+        uint32_t id=0,e=0;
+        static const char hex[]="0123456789ABCDEF";
+        frf_tinyusb_mouse_identity_stats(&id,&e);
+        *p++=' ';
+        for(int i=28;i>=0;i-=4){if(i==12)*p++=':';*p++=hex[(id>>i)&15u];}
+        *p++=' ';*p++='E';*p++=e?'1':'0';
     }
     *p = 0;
     if (!t[0]) return;

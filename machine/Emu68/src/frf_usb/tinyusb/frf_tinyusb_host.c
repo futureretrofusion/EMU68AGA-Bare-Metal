@@ -131,7 +131,7 @@ struct frf_mouse_bridge {
 static struct frf_mouse_bridge mouse_bridge[17][8];
 static struct frf_mouse_bridge *mouse_state(uint8_t a,uint8_t i)
 { return a && a<=16u && i<8u ? &mouse_bridge[a][i] : 0; }
-static volatile uint32_t mouse_wheel_reports,mouse_wheel_notches,mouse_last_len,mouse_mode;
+static volatile uint32_t mouse_wheel_reports,mouse_wheel_notches,mouse_last_len,mouse_mode,mouse_vidpid,mouse_eligible;
 extern int frf_vcia_wheel_pair(uint8_t code);
 static void mouse_wheel(int delta)
 {
@@ -151,6 +151,11 @@ void frf_tinyusb_mouse_packet_stats(uint32_t *len,uint32_t *mode)
 {
     *len=__atomic_load_n(&mouse_last_len,__ATOMIC_RELAXED);
     *mode=__atomic_load_n(&mouse_mode,__ATOMIC_RELAXED);
+}
+void frf_tinyusb_mouse_identity_stats(uint32_t *id,uint32_t *eligible)
+{
+    *id=__atomic_load_n(&mouse_vidpid,__ATOMIC_RELAXED);
+    *eligible=__atomic_load_n(&mouse_eligible,__ATOMIC_RELAXED);
 }
 #define FRF_HID_WATCH_SLOTS 16u
 static struct {
@@ -423,11 +428,23 @@ void tuh_hid_mount_cb(uint8_t addr,uint8_t idx,
         *m=(struct frf_mouse_bridge){0};
         if(protocol==HID_ITF_PROTOCOL_MOUSE) {
             uint16_t vid=0,pid=0;
-            (void)tuh_vid_pid_get(addr,&vid,&pid);
-            m->eligible=frf_native_usb_mouse_3825_report_ready_for(&m->layout,vid,pid,descriptor,descriptor_len);
+            tusb_desc_device_t dev;
+            /* The Pi4 R146 opt-in device reports VID zero. Do not use the
+               public TinyUSB accessor alone: it rejects VID zero and
+               erases the PID. Read the cached descriptor, like Pi4. */
+            int identity=tuh_descriptor_get_device_local(addr,&dev) &&
+                frf_mouse_device_identity((const uint8_t*)&dev,sizeof dev,&vid,&pid);
+            if(!identity)identity=tuh_vid_pid_get(addr,&vid,&pid);
+            m->eligible=identity && frf_native_usb_mouse_3825_report_ready_for(&m->layout,vid,pid,descriptor,descriptor_len);
+            __atomic_store_n(&mouse_vidpid,((uint32_t)vid<<16)|pid,__ATOMIC_RELAXED);
+            __atomic_store_n(&mouse_eligible,m->eligible,__ATOMIC_RELAXED);
+            if(m->eligible && tuh_hid_get_protocol(addr,idx)==HID_PROTOCOL_REPORT) {
+                m->mode=1;m->tried=3;
+                __atomic_store_n(&mouse_mode,1,__ATOMIC_RELAXED);
+            } else __atomic_store_n(&mouse_mode,0,__ATOMIC_RELAXED);
             if(!m->eligible && frf_native_usb_mouse_set_descriptor_for(&m->layout,descriptor,descriptor_len))
                 m->passive=frf_mouse_passive_layout(&m->layout);
-            kprintf("[RC20-MOUSE] VID:PID=%04x:%04x desc=%u exact=%u passive=%u\n",vid,pid,descriptor_len,m->eligible,m->passive);
+            kprintf("[RC21-MOUSE] VID:PID=%04x:%04x desc=%u exact=%u passive=%u\n",vid,pid,descriptor_len,m->eligible,m->passive);
         }
     }
     const uint32_t pad_before=frf_tinyusb_gamepad_count();
@@ -638,10 +655,13 @@ void tuh_hid_report_received_cb(uint8_t addr,uint8_t idx,
         frf_usb_reports++;
         if(m && (m->mode || (m->passive && wire_len==4u)))
             mouse_wheel((int)(int8_t)data[3]);
-        if(m && m->eligible && !m->tried && !m->mode &&
+        if(m && m->eligible && m->tried<3u && !m->mode &&
            tuh_hid_get_protocol(addr,idx)==HID_PROTOCOL_BOOT) {
-            m->tried=1;m->pending=1;
-            if(tuh_hid_set_protocol(addr,idx,HID_PROTOCOL_REPORT))return;
+            ++m->tried;m->pending=1;
+            /* A busy EP0 submission is not a device rejection. Retry
+               on up to two subsequent completed boot reports. Once
+               actually submitted, never repeat the mode switch. */
+            if(tuh_hid_set_protocol(addr,idx,HID_PROTOCOL_REPORT)){m->tried=3;return;}
             m->pending=0;
         }
     }
