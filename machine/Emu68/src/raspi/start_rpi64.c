@@ -251,7 +251,7 @@ static void draw_logo_rgb(uint32_t start_x, uint32_t start_y, uint32_t scale)
  * CPU0/CPU1 callbacks may race during boot; a nonblocking lock protects
  * rectangle drawing and keeps USB callbacks responsive.
  */
-#define FRF_PI3_RELEASE_VERSION "1.123-1P"
+#define FRF_PI3_RELEASE_VERSION "1.124-Pi3 RC1"
 #define FRF_PI3_RELEASE_TITLE "FRF EMU68AGA Bare Metal v" FRF_PI3_RELEASE_VERSION
 static volatile uint32_t post_flags;
 static uint64_t post_start_tick;
@@ -391,8 +391,8 @@ static void post_expanded(uint32_t flags)
     post_rect(x,y,w,2,cyan);post_rect(x,y+h-2,w,2,cyan);
     post_rect(x,y,2,h,cyan);post_rect(x+w-2,y,2,h,cyan);
     post_text(x+12,y+8,"EMU68AGA POST " __DATE__,white);
-    post_text(x+12,y+28,"FRF v" FRF_PI3_RELEASE_VERSION " / PI 3",green);
-    post_text(x+12,y+48,"AGA-STORM 1.123-1 PARTIAL",amber);
+    post_text(x+12,y+28,"FRF v" FRF_PI3_RELEASE_VERSION,green);
+    post_text(x+12,y+48,"AGA-STORM 1.124 PARTIAL",amber);
     post_text(x+12,y+68,"DWC2 / TINYUSB / CORE 1",cyan);
     post_rect(x+12,y+90,w-24,1,0x8410u);
     post_row(x+12,y+98,"AGA VIDEO",flags&2?"READY":"WAIT",flags&2?green:amber);

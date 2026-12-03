@@ -760,6 +760,11 @@ void emu68_raise_nmi(void)
     __asm__ volatile("sev" ::: "memory");
 }
 
+uint32_t emu68_get_vbr(void)
+{
+    return __atomic_load_n(&__m68k_state->VBR, __ATOMIC_RELAXED);
+}
+
 uint32_t emu68_get_sr(void)
 {
     return __m68k_state->SR;

@@ -93,7 +93,7 @@ void aud_reset(aga_t *a)
    clock brži je 0.92%, a sampleovi se rade iz emuliranog vremena */
 void aud_clock(aga_t *a)
 {
-    double cck_hz = a->ntsc ? 3579545.0 : 3546895.0;
+    double cck_hz = a->ntsc_strap ? 3579545.0 : 3546895.0;
     cck_per_sample = (int32_t)(cck_hz * 65536.0 / a->audio_rate);
 }
 

@@ -134,6 +134,8 @@ int      aga_tone_build(uint8_t lut[256], int percent, int gamma);
    for NTSC, $23 for PAL, whatever BEAMCON0 says. */
 void     aga_set_ntsc(aga_t *a, int on);
 int      aga_is_ntsc(const aga_t *a);
+/* Reset crystal, independent of BEAMCON0 geometry. */
+int      aga_is_ntsc_clock(const aga_t *a);
 
 /* ---- CPU side: custom register access ------------------------------------ */
 /* addr may be a full address (0xDFFxxx) or an offset (0..0x1FF). size = 1, 2 or 4. */

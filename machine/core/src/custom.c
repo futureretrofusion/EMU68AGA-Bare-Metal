@@ -1107,6 +1107,7 @@ void aga_set_gamma(aga_t *a, int gamma)
 }
 void aga_set_ntsc(aga_t *a, int on) { a->cfg.ntsc = on ? 1 : 0; }
 int aga_is_ntsc(const aga_t *a) { return a->ntsc; }
+int aga_is_ntsc_clock(const aga_t *a) { return a->ntsc_strap; }
 
 /* Render into caller-owned pages instead of the core's own frames. */
 void aga_set_framebuffers(aga_t *a, uint32_t *f0, uint32_t *f1)

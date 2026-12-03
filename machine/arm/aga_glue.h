@@ -129,7 +129,8 @@ int  aga_virtual_disk_pra(uint8_t *bits);
 /* aga_hvs.c: HVS plane output, coexisting with the P96 VideoCore driver */
 int  aga_video_init_at(uint8_t *fb_va, uintptr_t fb_phys);     /* core 0, at boot */
 int  aga_video_init(void);
-void aga_video_present(const uint32_t *frame, int native_active); /* AGA_OUT_W x AGA_OUT_H, 0x00RRGGBB */
+void aga_video_request_rtg_return(void);
+void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, uint64_t copper, int display_lines, int had_data, int x0, int x1, int y0, int y1); /* AGA_OUT_W x AGA_OUT_H, 0x00RRGGBB */
 void aga_video_set_window(int mode, int x, int y, int w, int h);  /* windowed presentation rectangle */
 void aga_video_set_zoom(int mode);   /* full screen: 0 whole overscan, 1 720x272, 2 640x256, 3 custom */
 void aga_video_cut_data(int d);      /* five more bits of a custom edge - $58C0 + E5(d) (aga_crop.h) */

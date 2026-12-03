@@ -607,6 +607,9 @@ static uint32_t  ptr0_word;         /* dlist word index PTR0 moje plane */
 static int       video_ok;
 #if defined(FRF_VIRTUAL_AGA) && defined(FRF_RTG_HANDOFF)
 static frf_rtg_handoff frf_rtg_display;
+static frf_desktop_return frf_desktop;
+static frf_native_claim frf_claim;
+static unsigned frf_rtg_return_requested;
 #endif
 /* Hand off on the video frame worker, not from the 68k reset callback.
  * Also compile the request hook for FRF_RTG_HANDOFF=OFF builds. */
@@ -2745,14 +2748,26 @@ static void hvs_check(void)
     bad_total += bad;
 }
 
-void aga_video_present(const uint32_t *frame, int native_active)
+void aga_video_request_rtg_return(void)
 {
+#if defined(FRF_VIRTUAL_AGA) && defined(FRF_RTG_HANDOFF)
+    __atomic_store_n(&frf_rtg_return_requested,1u,__ATOMIC_RELEASE);
+#endif
+}
+
+void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, uint64_t copper, int display_lines, int had_data, int x0, int x1, int y0, int y1)
+{
+    (void)vbr;(void)copper;(void)display_lines;(void)had_data;
+    (void)x0;(void)x1;(void)y0;(void)y1;
     /* Native output state is not the sandbox state in standalone mode. */
     __atomic_store_n(&frf_osd_native_video_active,0u,__ATOMIC_RELEASE);
     if (!video_ok) return;
     if (__atomic_exchange_n(&frf_guest_pal_request,0u,__ATOMIC_ACQ_REL)) {
 #if defined(FRF_VIRTUAL_AGA) && defined(FRF_RTG_HANDOFF)
         frf_rtg_handoff_guest_pal_reset(&frf_rtg_display);
+        frf_desktop=(frf_desktop_return){0};
+        frf_claim=(frf_native_claim){0};
+        __atomic_store_n(&frf_rtg_return_requested,0u,__ATOMIC_RELEASE);
 #else
         frf_force_pal_no_handoff=1;
 #endif
@@ -2772,23 +2787,49 @@ void aga_video_present(const uint32_t *frame, int native_active)
         int external = live != 0 && live != LIST_A && live != LIST_B &&
                        live != frf_rtg_display.boot_list &&
                        live < DL_RAM_WORDS - 0x70u && list_len(live) > 0;
-        unsigned was = frf_rtg_display.rtg_owns;
-        int pal_gate=frf_rtg_handoff_pal_gate(&frf_rtg_display,
-                                              native_active,external,live,cur_list!=0);
-        int rtg=0;
-        if (!pal_gate) {
-            rtg=frf_rtg_handoff_step(&frf_rtg_display,live,
-                    LIST_A,LIST_B,native_active,external,cur_list!=0);
-        }
-        if (rtg) {
-            if (!was) {
-                saved_list = live;
-                aga_diag_log("[RTG] external P96 display list claimed HDMI; yielding native AGA plane");
+        unsigned was=frf_rtg_display.rtg_owns;
+        int own=cur_list!=0 && (live==LIST_A || live==LIST_B);
+        int desktop=external && !own;
+        int pal_gate=frf_rtg_handoff_pal_gate(&frf_rtg_display,native_active,external,live,cur_list!=0);
+        int picture=0,claim=native_active,rtg=0;
+        int release=__atomic_exchange_n(&frf_rtg_return_requested,0u,__ATOMIC_ACQ_REL);
+        /* Never resurrect a firmware boot list as a desktop. */
+        int saved_desktop=saved_list && saved_list!=frf_rtg_display.boot_list &&
+            saved_list!=LIST_A && saved_list!=LIST_B &&
+            saved_list<DL_RAM_WORDS-0x70u && list_len(saved_list)>0;
+        if(!pal_gate) {
+            if((desktop||was) && !own && native_active && had_data) {
+                if(frame_woven){y0*=2;y1=y1*2+1;}
+                picture=frf_visible_picture(frame,AGA_OUT_W,
+                    frame_woven?2*AGA_OUT_H:AGA_OUT_H,x0,x1,y0,y1);
             }
-            if (cur_list) hide(); /* if P96 already owns HVS, don't overwrite it */
+            claim=frf_native_claim_step(&frf_claim,&frf_desktop,desktop||was,
+                own,native_active,display_lines,had_data,vbr,copper,picture);
+            rtg=frf_rtg_handoff_step(&frf_rtg_display,live,LIST_A,LIST_B,claim,external,cur_list!=0);
+            int context_native=native_active;
+            if(desktop && !frf_desktop.known && !had_data)context_native=0;
+            if(frf_desktop.release_latch && !own)context_native=claim;
+            int restored=frf_desktop_return_step(&frf_desktop,desktop,own,
+                context_native,vbr,copper,release && (desktop||saved_desktop));
+            if(restored && (desktop||saved_desktop)) {
+                if(cur_list)aga_video_hide();
+                frf_rtg_display.rtg_owns=1;
+                frf_rtg_display.saw_native_off=!claim;
+                frf_rtg_display.prev_native=!!claim;
+                frf_claim.useful_run=0;
+                return;
+            }
+        }
+        if(rtg) {
+            if(!was && external)saved_list=live;
+            if(cur_list)hide();
             return;
         }
-        if (was) aga_diag_log("[RTG] native AGA display became active; HDMI reclaimed");
+        if(was)aga_diag_log("[RTG] native AGA display became active; HDMI reclaimed");
+        /* Preserve existing PAL reset path before bitplanes become active. */
+        if(!pal_gate)native_active=frf_native_present(claim,own,rtg,
+            aga_program_mode && aga_program_rtg_yield);
+
     }
 #endif
     calib_on = 0;      /* the sandbox has the pages now: a Position screen left up is over */

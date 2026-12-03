@@ -1188,6 +1188,7 @@ int SYSWriteValToAddr(uint64_t value, uint64_t value2, int size, uint64_t far)
 #ifdef FRF_VIRTUAL_AGA
     if (frf_vcia_write(far, size, value)) return 1;
     if (frf_virtual_aga_picture_write(far, size, value)) return 1;
+    if (far==0xDFF1F2 && size==2 && (value&0xffffu)==0x5A0Fu) { aga_video_request_rtg_return(); return 1; }
     /* FRF standalone runtime ADF commands must work with aga_mode == 1.
      * Their interception used to be inside if(!aga_mode), unreachable in
      * the bare-metal machine. Only the explicit $ADxx magic is claimed. */
@@ -1797,6 +1798,7 @@ int SYSWriteValToAddr(uint64_t value, uint64_t value2, int size, uint64_t far)
 #ifdef FRF_VIRTUAL_AGA
     if (frf_vcia_write(far, size, value)) return 1;
     if (frf_virtual_aga_picture_write(far, size, value)) return 1;
+    if (far==0xDFF1F2 && size==2 && (value&0xffffu)==0x5A0Fu) { aga_video_request_rtg_return(); return 1; }
     /* FRF standalone runtime ADF commands must work with aga_mode == 1.
      * Their interception used to be inside if(!aga_mode), unreachable in
      * the bare-metal machine. Only the explicit $ADxx magic is claimed. */

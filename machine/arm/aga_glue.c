@@ -61,6 +61,7 @@ extern void mmu_unmap(uintptr_t virt, uintptr_t length);
 /* osigurava patchani Emu68: set/get AGA IPL bajta u INTF */
 extern void emu68_set_aga_ipl(int ipl);
 extern uint32_t emu68_get_sr(void);
+extern uint32_t emu68_get_vbr(void);
 extern uint32_t emu68_get_intf(void);
 extern uint32_t emu68_get_insn_count(void);
 extern uint32_t emu68_get_loop_ticks(void);
@@ -3211,8 +3212,20 @@ void aga_chipset_main(void)
         int wmode = 0, wx = 0, wy = 0, ww = 0, wh = 0;
         uint32_t program_cop1lc = 0;
         int program_display_lines = 0;
+        uint64_t desktop_copper=0;
+        uint32_t frame_vbr=0;
+        int frame_display_lines=0,frame_had_data=0;
+        int screen_x0=0,screen_x1=0,screen_y0=0,screen_y1=0;
         if (frame_pending) {
             native = aga_native_active(aga);
+            frame_display_lines=aga_last_frame_display_lines(aga);
+            frame_had_data=aga_last_frame_had_data(aga);
+            desktop_copper=((((uint64_t)aga_peek_reg(aga,0x084)&0x01ffu)<<48) |
+                            (((uint64_t)aga_peek_reg(aga,0x086)&0xfffeu)<<32) |
+                            (((uint64_t)aga_peek_reg(aga,0x080)&0x01ffu)<<16) |
+                             ((uint64_t)aga_peek_reg(aga,0x082)&0xfffeu));
+            aga_last_frame_window(aga,&screen_x0,&screen_x1,&screen_y0,&screen_y1);
+            frame_vbr=emu68_get_vbr();
             wmode = aga_window_mode(aga, &wx, &wy, &ww, &wh);
             if (aga_program_mode) {
                 program_cop1lc = ((((uint32_t)aga_peek_reg(aga, 0x080) & 0x01ffu) << 16) |
@@ -3326,16 +3339,17 @@ void aga_chipset_main(void)
             {   /* što je core napravio od framea - woven, PAL ili NTSC - i pacing
                    clock za standard od sad */
                 int row = 0, woven = aga_frame_woven(aga, &row), ntsc = aga_is_ntsc(aga);
+                int ntsc_clock=aga_is_ntsc_clock(aga);
                 aga_video_set_frame(woven, row, ntsc);
                 aga_video_set_frame_len(aga_last_frame_cck(aga));
                 int ax0, ax1, ay0, ay1;            /* and its display window, for Size Auto */
                 int aok = aga_last_frame_window(aga, &ax0, &ax1, &ay0, &ay1);
                 aga_video_auto_window(aok, ax0, ax1, ay0, ay1);
-                if (ntsc != paced_ntsc) {
-                    paced_ntsc = ntsc;
-                    ticks_per_cck_fp = (freq << 32) / (ntsc ? 3579545u : 3546895u);
+                if (ntsc_clock != paced_ntsc) {
+                    paced_ntsc = ntsc_clock;
+                    ticks_per_cck_fp = (freq << 32) / (ntsc_clock ? 3579545u : 3546895u);
                     ticks_per_cck = (ticks_per_cck_fp >> 32) ? (ticks_per_cck_fp >> 32) : 1;
-                    aga_diag_log(ntsc ? "[AGA] pacing: NTSC colour clock" : "[AGA] pacing: PAL colour clock");
+                    aga_diag_log(ntsc_clock ? "[AGA] pacing: NTSC colour clock" : "[AGA] pacing: PAL colour clock");
                 }
             }
             /* FRF V1.118 Copper handoff. P96/RTG ownership affects HDMI only;
@@ -3361,7 +3375,7 @@ void aga_chipset_main(void)
 #ifdef FRF_SNAP_DEV_CAPTURE
             if(snap_drop_present)snap_drop_present=0;else
 #endif
-            aga_video_present(aga_framebuffer(aga), native);   /* completed frame; stable for 20 ms */
+            aga_video_present(aga_framebuffer(aga), native, frame_vbr, desktop_copper, frame_display_lines, frame_had_data, screen_x0, screen_x1, screen_y0, screen_y1);   /* completed frame; stable for 20 ms */
             uint32_t us = (uint32_t)(((cntvct() - t0) * 1000000u) / freq);
             aga_diag_set(AGA_D_FRAME_US, us);
             aga_diag_max(AGA_D_FRAME_US_WORST, us);
