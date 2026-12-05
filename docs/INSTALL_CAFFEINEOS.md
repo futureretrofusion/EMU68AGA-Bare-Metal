@@ -61,10 +61,10 @@ Add or confirm these lines in `config.txt`:
 hdmi_force_hotplug=1
 hdmi_drive=2
 hdmi_group=1
-hdmi_mode=31
+hdmi_mode=19
 ```
 
-For Raspberry Pi firmware, CEA group 1 / mode 31 selects **1280x720p50**.
+For Raspberry Pi firmware, CEA group 1 / **mode 19** selects **1280x720p50**. **Mode 31 selects 1920x1080p50**, not 720p50.
 
 The retained working boot configuration also contains:
 
@@ -74,27 +74,21 @@ gpu_mem=32
 temp_soft_limit=70
 ```
 
-A compact tested baseline therefore looks like:
+A minimal starting example, keeping the ROM and other boot settings already supplied by the CaffeineOS image, is:
 
 ```ini
 kernel=kernel8.img
 arm_64bit=1
 disable_splash=1
-enable_gic=0
-avoid_warnings=1
-enable_uart=1
-
-core_freq=250
 gpu_mem=32
-temp_soft_limit=70
 
 hdmi_force_hotplug=1
 hdmi_drive=2
 hdmi_group=1
-hdmi_mode=31
+hdmi_mode=19
 ```
 
-Keep any additional CaffeineOS-specific settings that your image requires.
+**Edit your existing `config.txt` rather than replacing it wholesale.** Keep the correct `initramfs` ROM entry and any other settings required by your CaffeineOS image. EMU68AGA Bare Metal does not need PiStorm GPIO override lines or an additional `cmdline.txt` directive as part of this baseline. `enable_uart=1` is optional for serial debugging, not normal operation. Do not enable `avoid_warnings=1` merely to hide firmware diagnostics while troubleshooting.
 
 ## 4. Overclocking
 
