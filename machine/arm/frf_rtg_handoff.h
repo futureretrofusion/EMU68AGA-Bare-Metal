@@ -222,4 +222,52 @@ static inline int frf_visible_picture(const uint32_t *frame,int width,int height
         }
     return diff>=4 && same>=1;
 }
+
+/* RC2 Pi3 HVS blanking guard.
+ * R149B correctly keeps a native game visible during intentional zero-DMA
+ * frames. RC1, however, used the fact that our HVS list was still selected
+ * as an INDEFINITE reason to keep presenting native output after AGS quit.
+ *
+ * Preserve ongoing sandbox/game sessions without timeout. Outside a native
+ * session, permit the old 1.123-1P RTG hand-back after a bounded sequence
+ * of genuinely non-native frames, and only with a validated desktop list.
+ * At 50Hz the 75-frame grace period is 1.5 seconds; it filters transient
+ * native blanks but is NOT permission to take over an active game.
+ */
+/* The emulator can report native_active=1 for a uniform COLOR00-only
+ * Workbench screen with no bitplane picture, even after an app has exited.
+ * That is not evidence of an active game once the sandbox is closed and
+ * a validated P96 desktop is ready. Keep the original result for an active
+ * WHDLoad sandbox or until an RTG destination actually exists. */
+static inline int frf_native_exit_effective_claim(int raw_native,
+                 int had_picture_data, int sandbox_active, int desktop_valid)
+{
+    return !!raw_native && (had_picture_data || sandbox_active || !desktop_valid);
+}
+
+typedef struct {
+    unsigned exit_idle_frames;
+    unsigned releases;
+} frf_native_exit_guard;
+static inline int frf_native_exit_hold_step(frf_native_exit_guard *g,
+                 int native, int own_list, int sandbox_active,
+                 int desktop_list_valid, int force_pal_reset)
+{
+    if (!own_list || native) {
+        g->exit_idle_frames=0;
+        return !!native;
+    }
+    if (sandbox_active || force_pal_reset || !desktop_list_valid) {
+        g->exit_idle_frames=0;
+        return 1;
+    }
+    if (g->exit_idle_frames < 75u) ++g->exit_idle_frames;
+    if (g->exit_idle_frames == 75u) {
+        ++g->releases;
+        /* Exactly one counter increment per completed idle episode. */
+        ++g->exit_idle_frames;
+        return 0;
+    }
+    return g->exit_idle_frames < 75u;
+}
 #endif

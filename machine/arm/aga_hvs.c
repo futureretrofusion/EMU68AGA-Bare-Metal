@@ -609,6 +609,7 @@ static int       video_ok;
 static frf_rtg_handoff frf_rtg_display;
 static frf_desktop_return frf_desktop;
 static frf_native_claim frf_claim;
+static frf_native_exit_guard frf_exit_guard;
 static unsigned frf_rtg_return_requested;
 #endif
 /* Hand off on the video frame worker, not from the 68k reset callback.
@@ -2767,6 +2768,7 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
         frf_rtg_handoff_guest_pal_reset(&frf_rtg_display);
         frf_desktop=(frf_desktop_return){0};
         frf_claim=(frf_native_claim){0};
+        frf_exit_guard=(frf_native_exit_guard){0};
         __atomic_store_n(&frf_rtg_return_requested,0u,__ATOMIC_RELEASE);
 #else
         frf_force_pal_no_handoff=1;
@@ -2805,7 +2807,13 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
             }
             claim=frf_native_claim_step(&frf_claim,&frf_desktop,desktop||was,
                 own,native_active,display_lines,had_data,vbr,copper,picture);
-            rtg=frf_rtg_handoff_step(&frf_rtg_display,live,LIST_A,LIST_B,claim,external,cur_list!=0);
+            /* A live WHDLoad/native sandbox owns HVS through temporary
+               DMA blanking even if P96 flips its offscreen desktop list.
+               Do not misinterpret that flip as an RTG takeover. */
+            int protected_native=aga_sandbox_active && cur_list &&
+                !aga_program_rtg_yield && !release;
+            rtg=frf_rtg_handoff_step(&frf_rtg_display,live,LIST_A,LIST_B,
+                claim,external && !protected_native,cur_list!=0);
             int context_native=native_active;
             if(desktop && !frf_desktop.known && !had_data)context_native=0;
             if(frf_desktop.release_latch && !own)context_native=claim;
@@ -2827,8 +2835,20 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
         }
         if(was)aga_diag_log("[RTG] native AGA display became active; HDMI reclaimed");
         /* Preserve existing PAL reset path before bitplanes become active. */
-        if(!pal_gate)native_active=frf_native_present(claim,own,rtg,
-            aga_program_mode && aga_program_rtg_yield);
+        if(!pal_gate) {
+            /* RC1's (claim || own) kept our native list up forever after
+               AGS finished. Holding through arbitrary game blanks is safe
+               only while the native sandbox is live. A quiet non-sandbox
+               screen with a known P96 list yields after 75 idle frames. */
+            int ready_rtg=desktop||saved_desktop;
+            int picture_claim=frf_native_exit_effective_claim(
+                claim,had_data,aga_sandbox_active,ready_rtg);
+            int hold_native=frf_native_exit_hold_step(&frf_exit_guard,
+                picture_claim,cur_list!=0,aga_sandbox_active,
+                ready_rtg,frf_rtg_display.force_pal_until_rtg);
+            native_active=frf_native_present(picture_claim,hold_native,rtg,
+                aga_program_mode && aga_program_rtg_yield);
+        }
 
     }
 #endif
