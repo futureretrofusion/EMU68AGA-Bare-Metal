@@ -1,26 +1,45 @@
-# FRF EMU68AGA — Pi 3 v1.124 RC2 (RTG Guarded)
-Release candidate / hardware trial — 8 December 2026
+# FRF EMU68AGA Bare Metal — Pi 3 v1.124 RC2 (RTG guarded handoff)
+
+**Release status:** Pi 3 hardware test candidate, 8 December 2026. Based on the RC1 chipset-timing update. This is a community development release, not an official upstream Emu68/AGA-Storm release.
 
 ## Symptoms addressed
-- **v1.123-1P:** While WHDLoad/native AGA video briefly blanked (for example, zero-DMA frames), the P96/RTG desktop could become visible through the game.
-- **v1.124 RC1:** The stronger native HVS hold prevented those RTG flashes, but could keep the native/blank/white display selected *after* AGS or a native application exited, preventing the expected return to RTG Workbench.
+
+On v1.123-1P, **RTG desktop pixels could briefly show through native AGA/WHDLoad video**, especially during game blank frames and screen transitions. RC1 held the native video plane more aggressively to prevent this, but **sometimes held it too long after a game or AGS exited**, causing a blank/flat native screen to remain instead of returning to RTG Workbench. RC2 balances those cases.
 
 ## RC2 fix
-- While the WHDLoad/native sandbox is active, preserve native HVS ownership through arbitrarily long temporary blank periods; ignore offscreen P96 display-list flips as a reason to take over HDMI.
-- After the sandbox has ended, permit hand-back to a **validated** P96 desktop only after **75 consecutive inactive/flat native frames** (about 1.5 seconds at 50 Hz). Reset the counter when real native picture data returns.
-- A flat COLOR00-only native screen without bitplane picture data is no longer sufficient by itself to hold the native output forever once the sandbox is closed and a validated RTG desktop is available.
-- Retain explicit RTG return and warm-reset/PAL-gate protection. No changes to AGA-Storm 1.124 clock, BEAMCON0 geometry, Paula audio divisor or USB implementation.
-- Boot version string updated to `1.124-Pi3 RC2`.
 
-## Validation and status
-- Cross-compiled the Pi 3 AArch64 big-endian kernel successfully.
-- RC2 native blank/exit guard and R149B/R149C/R150A/R150B/RC11 RTG regression tests pass; 400 PAL/NTSC clock/audio transitions pass.
-- Installed and selected on the user's Pi 3 test SD card, with v1.123-1P retained for rollback. **RC2 gameplay/HDMI exit behaviour is not yet confirmed by a completed on-device test**. Please report AGS exit, WHDLoad long blank frames, RTG desktop return and Lionheart sea scrolling.
-- During the same testing period, Work and WHDLoad PFS3 root metadata became unreadable. Six damaged sectors were restored from matching backups, and the card booted normally again on v1.123-1P. **No causal connection to RC2 has been established**; this incident is not claimed as an RC2 fix.
+- **Protect native WHDLoad output during blank frames:** while the native-game sandbox is active, background P96/RTG page flips cannot take the HDMI display away from AGA, including during extended blanking.
+- **Release after an actual native exit:** once the sandbox has ended and a validated RTG desktop is present, allow the native display to yield after 75 consecutive inactive or flat COLOR00-only frames (approximately 1.5 seconds at PAL 50 Hz). Genuine native picture data resets the countdown.
+- Retain the PAL-reset gate, explicit RTG return handling and the existing screen-claim safeguards.
+- Preserve RC1's **AGA-Storm 1.124 PAL/NTSC clock, BEAMCON0 geometry, Paula sample-divisor and frame-pacing work** unchanged. No USB, core chipset or audio source changes in RC2 relative to RC1.
 
-## Installation
-For **Raspberry Pi 3 only**: copy `kernel8-pi3-v1124-rc2-rtg-guarded.img` to the FAT boot partition and set `[pi3]` `kernel=kernel8-pi3-v1124-rc2-rtg-guarded.img` in `config.txt`. Retain the working `kernel8-pi3-v1123-1p.img` for rollback. Do not change the Pi 4/Pi 5 sections. Kickstart ROM and AmigaOS/AGS files are not distributed.
+## WHDLoadWrapper: optional compatibility tool, not a requirement
 
-Kernel SHA-256: `c322b5d819fce3652f1f8006e2047dc02b2569933e392daec14099797640bc16`.
+**WHDLoadWrapper is not absolutely necessary** for this build. Many games and AGS/WHDLoad setups run without it. Use it **only when a particular game or setup exhibits a problem** that a compatibility workaround can address. It should not be installed or enabled indiscriminately.
 
-Source changes: `machine/arm/aga_hvs.c`, `machine/arm/frf_rtg_handoff.h`, `machine/Emu68/src/raspi/start_rpi64.c`; new regression test in `tests/test_pi3_v1124_rc2_handoff.c`. The included `PI3_RC2_VS_RC1.patch` shows the exact changes against RC1.
+The long-term goal is **original Amiga chipset behaviour and timing parity within AGA-Storm itself**—including Copper, blitter, DMA, raster/video and audio timing—so that compatibility wrappers and per-game workarounds become progressively redundant. This is a development goal, **not a claim of cycle-exact chipset parity today**. Lionheart's scrolling/water timing defects are useful regression cases for this effort.
+
+## Pi 3B video performance
+
+On the **stock-clock Raspberry Pi 3B, without overclocking**, testing has shown **noticeably smoother native video rendering** than earlier builds. The practical improvement is in perceived frame stability and handoff behaviour, not a claim that the Pi 3 CPU has become faster or that every title runs perfectly. No controlled frame-time benchmark is supplied with this release, so this observation should be treated as user-reported hardware experience rather than a quantified performance guarantee. The 1.124 timing and 50 Hz frame-pacing work provides a basis for further verification.
+
+## Verification and limits
+
+- Big-endian AArch64 Pi 3 kernel built successfully.
+- Six RTG/native handoff regression suites pass, including long blanking, RTG flip protection, native exit and PAL reset scenarios.
+- 400 PAL/NTSC timing/audio mode transitions passed the host test.
+- RC2 was selected on the Pi 3 test SD card and its kernel bytes verified; full on-hardware video/AGS regression results remain pending.
+- During a separate AGS test cycle, the SD card's **Work:** and **WHDLoad:** PFS3 metadata became unreadable. Six metadata sectors were restored from verified backups and the card booted again. **The cause was not established; there is no evidence identifying RC2 as the cause.** Do not claim this video fix repairs filesystem corruption.
+
+## Install / rollback
+
+Copy `kernel8-pi3-v1124-rc2-rtg-guarded.img` to the FAT boot partition and set only:
+
+```ini
+[pi3]
+kernel=kernel8-pi3-v1124-rc2-rtg-guarded.img
+```
+
+Retain `kernel8-pi3-v1123-1p.img` for rollback. Do not change the Pi 4 or Pi 5 configuration sections.
+
+The release ZIP includes the Pi 3 binary, source delta and test. All original upstream/third-party licence obligations remain applicable.
