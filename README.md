@@ -12,7 +12,9 @@ PiStorm and AGA-PiStorm have already shown how much of an Amiga can run in softw
 
 Our role is to adapt and integrate the existing emulation for standalone use, and improve compatibility as development continues. Credit for the underlying work belongs to **Emu68, AGA-PiStorm and their contributors**, with further acknowledgements below.
 
-**Current public release: [EMU68AGA Bare Metal v0.10.40a](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/releases/tag/v0.10.40a) (23 October 2026).**
+**Latest Pi 3 RTG fix: [v1.124 RC4 — direct-RTG grid fix](RELEASE_NOTES_v1.124-Pi3-RC4-RTG-GridFix.md).** The VideoCore 1.5 VC4 filtering correction has been confirmed working on Pi 3 hardware. RC4 also updates the POST label; its freshly built kernel still requires its first hardware boot test. Driver and kernel are packaged together.
+
+**Legacy USB/HID release:** [EMU68AGA Bare Metal v0.10.40a](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/releases/tag/v0.10.40a) (23 October 2026).**
 Hardware-verified Pi 3 USB/HID endian correction, including working gamepad direction and button input. Download the ready-to-copy `kernel8.img` and matching R40a ZIP from that release. The release does not include Kickstart ROM, AmigaOS or commercial software. Earlier R18–R23 experimental release entries have been archived as **unpublished drafts**; their assets and Git tags are retained for maintainers. See [historical release index](docs/ARCHIVED_RELEASES_2026-10-23.md).
 
 ## Experimental AGA-Storm v1.121 integration

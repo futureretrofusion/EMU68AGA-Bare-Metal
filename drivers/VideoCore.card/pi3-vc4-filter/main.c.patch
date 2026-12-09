@@ -1,0 +1,19 @@
+--- a/src/main.c
++++ b/src/main.c
+@@ -31,6 +31,7 @@
+ #include "vc4.h"
+ #include "vc6.h"
+ #include "unicam.h"
++#include "pi3_vc4_filter.h"
+ #include "buddyalloc.h"
+ 
+ int __attribute__((no_reorder)) _start()
+@@ -920,7 +921,7 @@
+         if (VC4Base->vc4_VideoCore6)
+             compute_scaling_kernel((uint32_t *)0xf2404000, kernel_start, VC4Base->vc4_Kernel_B, VC4Base->vc4_Kernel_C);
+         else
+-            compute_scaling_kernel((uint32_t *)0xf2402000, kernel_start, VC4Base->vc4_Kernel_B, VC4Base->vc4_Kernel_C);
++            vc4_safe_filter_init(kernel_start);
+     else
+         if (VC4Base->vc4_VideoCore6)
+             compute_nearest_neighbour_kernel((uint32_t *)0xf2404000, kernel_start);

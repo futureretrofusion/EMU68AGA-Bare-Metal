@@ -1,0 +1,2 @@
+ee7fa0eed2eb96d0c289786b789d251b10be1c3eda01f46fa62ee5f2e4062bc7  kernel8-pi3-v1124-rc4-rtg-grid-fix.img
+c3b574d0be2ac2f4ca784a064db1bcd397eda5be4bbb5c2149c1b3ff279e8414  VideoCore.card

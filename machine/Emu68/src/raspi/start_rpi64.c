@@ -251,7 +251,7 @@ static void draw_logo_rgb(uint32_t start_x, uint32_t start_y, uint32_t scale)
  * CPU0/CPU1 callbacks may race during boot; a nonblocking lock protects
  * rectangle drawing and keeps USB callbacks responsive.
  */
-#define FRF_PI3_RELEASE_VERSION "1.124-Pi3 RC3B WR TEST"
+#define FRF_PI3_RELEASE_VERSION "1.124-Pi3 RC4 RTG"
 #define FRF_PI3_RELEASE_TITLE "FRF EMU68AGA Bare Metal v" FRF_PI3_RELEASE_VERSION
 static volatile uint32_t post_flags;
 static uint64_t post_start_tick;

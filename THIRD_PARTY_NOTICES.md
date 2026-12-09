@@ -89,3 +89,11 @@ We encourage users to support upstream development directly:
 
 FRF donations are separate from these upstream projects and should
 not be represented as funding their authors.
+
+### Pi 3 RC4 VideoCore.card compatibility modification (10 December 2026)
+The Pi 3 RC4 distribution includes a modified VideoCore.card 1.5 binary.
+VideoCore.card remains the work of Michal Schulz and contributors under MPL-2.0.
+The VC4 RTG filter compatibility change, modified source file and minimal patch
+are available in drivers/VideoCore.card/pi3-vc4-filter/.
+Upstream source: https://github.com/michalsc/VideoCore.card (commit e49193a).
+FRF does not claim authorship of the upstream driver or any application.
