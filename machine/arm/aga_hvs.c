@@ -616,6 +616,16 @@ static unsigned frf_rtg_return_requested;
  * Also compile the request hook for FRF_RTG_HANDOFF=OFF builds. */
 static volatile uint32_t frf_guest_pal_request;
 static volatile int frf_force_pal_no_handoff;
+/* Warm reset is handled on the HVS frame worker.  Until a new P96 claim,
+ * never compose the old RTG list underneath the reset/boot display. */
+static inline int frf_reset_pal_active(void)
+{
+#if defined(FRF_VIRTUAL_AGA) && defined(FRF_RTG_HANDOFF)
+    return frf_rtg_display.force_pal_until_rtg != 0u;
+#else
+    return frf_force_pal_no_handoff != 0;
+#endif
+}
 void aga_video_guest_pal_reset_request(void)
 {
     __atomic_store_n(&frf_guest_pal_request,1u,__ATOMIC_RELEASE);
@@ -1446,13 +1456,14 @@ static void hud_compose(uintptr_t frame_phys)
 static void show_frame(uintptr_t frame_phys, int compose_hud)
 {
     uint32_t live = reg_rd(REG_DISPLIST1);
-    if (aga_program_mode && cur_list &&
+    if (aga_program_mode && cur_list && !frf_reset_pal_active() &&
         live != LIST_A && live != LIST_B && !aga_program_rtg_yield) {
         /* P96 may flip its desktop list in the background of a native
            game. Remember that list for return, but do not display it. */
         saved_list = live;
     }
-    int same_geometry = cur_is_windowed == win_mode && cur_x == win_x && cur_y == win_y && cur_w == win_w && cur_h == win_h
+    int effective_windowed = win_mode && !frf_reset_pal_active();
+    int same_geometry = cur_is_windowed == effective_windowed && cur_x == win_x && cur_y == win_y && cur_w == win_w && cur_h == win_h
                         && cur_zoom_gen == zoom_gen;
     if (cur_list && live == cur_list && same_geometry && !cur_black) {
         if (hvs_gen == 4) {
@@ -1478,7 +1489,7 @@ static void show_frame(uintptr_t frame_phys, int compose_hud)
             if (compose_hud) hud_compose(frame_phys);
 
             uint32_t block = (cur_list == LIST_A) ? LIST_B : LIST_A;
-            if (win_mode && list_len(saved_list) > 0)
+            if (effective_windowed && list_len(saved_list) > 0)
                 build_windowed_list(block, saved_list, frame_phys, win_x, win_y, win_w, win_h);
             else
                 build_list(block, frame_phys);
@@ -1493,7 +1504,7 @@ static void show_frame(uintptr_t frame_phys, int compose_hud)
         return;
     }
     /* someone else's list is live: remember it to hand back / build on */
-    if (live != LIST_A && live != LIST_B) saved_list = live;
+    if (live != LIST_A && live != LIST_B && !frf_reset_pal_active()) saved_list = live;
     if (hvs_gen == 4) {                       /* VC6 pointer probe counters su ovdje slobodni */
         aga_diag_set(AGA_D_PTR_IN_LIST, saved_list);
         aga_diag_set(AGA_D_PTR_IN_PLANES, list_len(saved_list));
@@ -1509,14 +1520,14 @@ static void show_frame(uintptr_t frame_phys, int compose_hud)
        is still scanning; wait for it to move to the current one first */
     if (AGA_PI3_BUILD && cur_list && reg_rd(REG_DISPLACT1) == block) wait_latched(cur_list, 25000);
     if (compose_hud) hud_compose(frame_phys);
-    if (win_mode && list_len(saved_list) > 0)
+    if (effective_windowed && list_len(saved_list) > 0)
         build_windowed_list(block, saved_list, frame_phys, win_x, win_y, win_w, win_h);
     else
         build_list(block, frame_phys);
     reg_wr(REG_DISPLIST1, block);
     cur_list = block;
     cur_black = 0;
-    cur_is_windowed = win_mode; cur_x = win_x; cur_y = win_y; cur_w = win_w; cur_h = win_h;
+    cur_is_windowed = effective_windowed; cur_x = win_x; cur_y = win_y; cur_w = win_w; cur_h = win_h;
     cur_zoom_gen = zoom_gen;
 }
 
@@ -1534,7 +1545,7 @@ static void show_black(void)
 {
     uint32_t live = reg_rd(REG_DISPLIST1);
     if (cur_black && cur_list && live == cur_list) return;
-    if (live != LIST_A && live != LIST_B) saved_list = live;
+    if (live != LIST_A && live != LIST_B && !frf_reset_pal_active()) saved_list = live;
     dl_borrow();
     uint32_t block = (cur_list == LIST_A) ? LIST_B : LIST_A;
     if (AGA_PI3_BUILD && cur_list && reg_rd(REG_DISPLACT1) == block) wait_latched(cur_list, 25000);
@@ -1547,6 +1558,8 @@ static void show_black(void)
 static void hide(void)
 {
     if (!cur_list) return;
+    /* An AGS exit during warm reboot must not restore the stale P96 list. */
+    if (frf_reset_pal_active()) return;
     uint32_t live = reg_rd(REG_DISPLIST1);
     /* Hand the driver's list back whenever mine was the one shown. Used to
        be conditional on the register reading back my address, and a Pi 3
@@ -2766,6 +2779,9 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
     if (__atomic_exchange_n(&frf_guest_pal_request,0u,__ATOMIC_ACQ_REL)) {
 #if defined(FRF_VIRTUAL_AGA) && defined(FRF_RTG_HANDOFF)
         frf_rtg_handoff_guest_pal_reset(&frf_rtg_display);
+        /* Pre-reset RTG list may still look valid but contain a dead desktop.
+         * Do not offer it to hide()/AGS exit until P96 claims HDMI anew. */
+        saved_list=frf_rtg_display.boot_list;
         frf_desktop=(frf_desktop_return){0};
         frf_claim=(frf_native_claim){0};
         frf_exit_guard=(frf_native_exit_guard){0};
@@ -2792,9 +2808,18 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
         unsigned was=frf_rtg_display.rtg_owns;
         int own=cur_list!=0 && (live==LIST_A || live==LIST_B);
         int desktop=external && !own;
-        int pal_gate=frf_rtg_handoff_pal_gate(&frf_rtg_display,native_active,external,live,cur_list!=0);
-        int picture=0,claim=native_active,rtg=0;
         int release=__atomic_exchange_n(&frf_rtg_return_requested,0u,__ATOMIC_ACQ_REL);
+        int reset_native_picture=native_active && had_data && display_lines>=16 && !release;
+        if (reset_native_picture && external && frf_rtg_display.force_pal_until_rtg) {
+            int sy0=y0,sy1=y1;
+            if(frame_woven){sy0*=2;sy1=sy1*2+1;}
+            reset_native_picture=frf_visible_picture(frame,AGA_OUT_W,
+                frame_woven?2*AGA_OUT_H:AGA_OUT_H,x0,x1,sy0,sy1);
+        }
+        int reset_gate_was=frf_rtg_display.force_pal_until_rtg;
+        int pal_gate=frf_rtg_handoff_pal_gate(&frf_rtg_display,reset_native_picture,external,live,cur_list!=0);
+        if(reset_gate_was && !pal_gate) aga_diag_log("[RTG] reset PAL gate released: fresh P96 HVS list");
+        int picture=0,claim=native_active,rtg=0;
         /* Never resurrect a firmware boot list as a desktop. */
         int saved_desktop=saved_list && saved_list!=frf_rtg_display.boot_list &&
             saved_list!=LIST_A && saved_list!=LIST_B &&
@@ -2805,8 +2830,9 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
                 picture=frf_visible_picture(frame,AGA_OUT_W,
                     frame_woven?2*AGA_OUT_H:AGA_OUT_H,x0,x1,y0,y1);
             }
+            int native_for_claim=native_active && frf_rtg_reset_native_claim(&frf_rtg_display,picture);
             claim=frf_native_claim_step(&frf_claim,&frf_desktop,desktop||was,
-                own,native_active,display_lines,had_data,vbr,copper,picture);
+                own,native_for_claim,display_lines,had_data,vbr,copper,picture);
             /* A live WHDLoad/native sandbox owns HVS through temporary
                DMA blanking even if P96 flips its offscreen desktop list.
                Do not misinterpret that flip as an RTG takeover. */
@@ -2872,6 +2898,16 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
             /* Before Kickstart programs its first bitplanes, keep an opaque
              * PAL-native HVS plane up. Hiding here would reveal the old RTG
              * list, exactly the wrong behavior during warm reset. */
+            /* Show native COLOR00/Kickstart frames instead of black on warm reset. */
+            if(frame) {
+                uintptr_t off=(uintptr_t)frame-(uintptr_t)fb_va;
+                if((uintptr_t)frame >= (uintptr_t)fb_va && off<3u*FB_BYTES && !(off%FB_BYTES)) {
+                    show_frame(fb_phys+off,0);
+                    fb_page=(int)(off/FB_BYTES);
+                    __atomic_store_n(&frf_osd_native_video_active,1u,__ATOMIC_RELEASE);
+                    return;
+                }
+            }
             int p=fb_next_page(fb_page);
             uint32_t *dst=(uint32_t *)(fb_va+(uintptr_t)p*FB_BYTES);
             for (unsigned i=0;i<AGA_OUT_W*AGA_OUT_H;i++)

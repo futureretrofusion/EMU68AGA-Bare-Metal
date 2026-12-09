@@ -18,6 +18,7 @@ typedef struct {
     unsigned returns;
     unsigned force_pal_until_rtg;
     unsigned pal_seen_native;
+    unsigned reset_desktop_guard;
     unsigned new_external_stable;
     uint32_t new_external_list;
 } frf_rtg_handoff;
@@ -43,6 +44,9 @@ static inline int frf_rtg_handoff_pal_gate(frf_rtg_handoff *h,
                                            uint32_t live,int own_visible)
 {
     if (!h->force_pal_until_rtg) return 0;
+    /* Our PAL HVS list being selected establishes a fresh reset-era native
+     * phase even when Kickstart uses COLOR00 without bitplanes. */
+    if (own_visible && !external_valid) h->pal_seen_native=1u;
     if (native) {
         h->pal_seen_native=1u;
         h->new_external_stable=0u;
@@ -59,12 +63,23 @@ static inline int frf_rtg_handoff_pal_gate(frf_rtg_handoff *h,
         if (h->new_external_stable>=1u) {
             h->force_pal_until_rtg=0u;
             h->rtg_owns=1u;
+            h->reset_desktop_guard=1u;
             h->saw_native_off=1u;
             return 0;
         }
     } else {
         h->new_external_stable=0u;
     }
+    return 1;
+}
+
+/* After a warm reset, ignore residual AGA/Copper activity on the RTG desktop.
+ * A genuinely varied native frame re-enables ordinary AGA screen claims. */
+static inline int frf_rtg_reset_native_claim(frf_rtg_handoff *h,int picture)
+{
+    if (!h->reset_desktop_guard) return 1;
+    if (!picture) return 0;
+    h->reset_desktop_guard=0;
     return 1;
 }
 
