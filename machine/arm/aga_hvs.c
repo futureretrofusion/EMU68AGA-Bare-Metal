@@ -1557,6 +1557,9 @@ static void show_black(void)
 
 static void hide(void)
 {
+    /* Native HVS plane ownership is genuinely relinquished here.
+     * This is the proper time to revoke the keyboard OSD gate. */
+    __atomic_store_n(&frf_osd_native_video_active,0u,__ATOMIC_RELEASE);
     if (!cur_list) return;
     /* An AGS exit during warm reboot must not restore the stale P96 list. */
     if (frf_reset_pal_active()) return;
@@ -2773,9 +2776,14 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
 {
     (void)vbr;(void)copper;(void)display_lines;(void)had_data;
     (void)x0;(void)x1;(void)y0;(void)y1;
-    /* Native output state is not the sandbox state in standalone mode. */
-    __atomic_store_n(&frf_osd_native_video_active,0u,__ATOMIC_RELEASE);
-    if (!video_ok) return;
+    /* RC9: do NOT clear OSD ownership at the start of every present.
+     * USB/CIA service runs concurrently and would discard a valid F12
+     * during this transient zero. The last completed HVS ownership state
+     * stays valid until hide()/RTG handoff explicitly revokes it. */
+    if (!video_ok) {
+        __atomic_store_n(&frf_osd_native_video_active,0u,__ATOMIC_RELEASE);
+        return;
+    }
     if (__atomic_exchange_n(&frf_guest_pal_request,0u,__ATOMIC_ACQ_REL)) {
 #if defined(FRF_VIRTUAL_AGA) && defined(FRF_RTG_HANDOFF)
         frf_rtg_handoff_guest_pal_reset(&frf_rtg_display);
@@ -2846,6 +2854,7 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
             int restored=frf_desktop_return_step(&frf_desktop,desktop,own,
                 context_native,vbr,copper,release && (desktop||saved_desktop));
             if(restored && (desktop||saved_desktop)) {
+                __atomic_store_n(&frf_osd_native_video_active,0u,__ATOMIC_RELEASE);
                 if(cur_list)aga_video_hide();
                 frf_rtg_display.rtg_owns=1;
                 frf_rtg_display.saw_native_off=!claim;
@@ -2855,6 +2864,7 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
             }
         }
         if(rtg) {
+            __atomic_store_n(&frf_osd_native_video_active,0u,__ATOMIC_RELEASE);
             if(!was && external)saved_list=live;
             if(cur_list)hide();
             return;
@@ -2980,7 +2990,11 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
         return;
     }
     if (aga_rgbout_hdmi_off()) {
-        /* igra samo na RGB portu: frame ipak ide coreu 1 */
+        /* RC9: RGB-only games used to bypass show_frame() and therefore
+         * never compose the OSD into their completed native framebuffer.
+         * RGB output still receives the HUD/menu; HDMI stays black, as
+         * explicitly requested by RGB-only video mode. */
+        if(osd_enabled())osd_render(dst,frame_woven);
         show_black();
         fb_page = page;
         aga_rgbout_frame(rgb, rgb_pitch, frame_woven ? -1 : page);

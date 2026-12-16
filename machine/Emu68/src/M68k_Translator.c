@@ -540,14 +540,18 @@ static inline uintptr_t M68K_Translate(uint16_t *M68kCodePtr, uint32_t *arm_star
 
         if (in_code > ctx.tc_M68kCodePtr)
         {
+            /* AGA-STORM 1.125: COUNT=1 must not underflow a zero
+             * reverse-jump budget into -1 and keep translating. */
             if (last_rev_jump == ctx.tc_M68kCodePtr) {
-                if (--max_rev_jumps == 0) {
+                if (--max_rev_jumps <= 0) {
                     break;
                 }
             }
             else {
                 last_rev_jump = ctx.tc_M68kCodePtr;
                 max_rev_jumps = var_EMU68_MAX_LOOP_COUNT - 1;
+                if (max_rev_jumps <= 0)
+                    break;
             }
         }
 

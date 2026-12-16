@@ -1,0 +1,110 @@
+Neptune - Licensing & Attribution
+=================================
+
+Neptune is an incompatible fork of the Poseidon USB stack. It is derived from
+Poseidon, whose original author and Initial Developer is Chris Hodges, by way
+of the AROS Development Team's Poseidon sources (AROS commit c01498ab, see
+AROS-BASELINE). It is not Poseidon and is not maintained by or affiliated with
+Chris Hodges or the AROS Development Team.
+
+Primary license: AROS Public License (APL) Version 1.1. The full text is in the
+LICENSE file at the root of this repository.
+
+Chris Hodges, the original author of Poseidon, placed his Poseidon sources and
+related files into the AROS repository under the AROS Public License:
+
+    I, Chris Hodges, hereby provide my Poseidon sources and related files in
+    the AROS Repository under the terms of the AROS Public License.
+
+    Signed off
+    Chris Hodges, 26.08.2009
+
+Poseidon is (C) Copyright 2002-2009 Chris Hodges and (C) Copyright 2009-2026 The
+AROS Development Team. Neptune, as a work derived from it, is distributed under
+the same AROS Public License.
+
+----------------------------------------------------------------------------
+
+Third-party code
+----------------
+
+  classes/lan78xx - substantial portions of the chip-init, MII access, RX/TX
+  framing and link-watcher logic are ports of OpenBSD's if_mue.c,
+  (c) 2018 Kevin Lo <kevlo@openbsd.org>, redistributed under the ISC licence.
+  The full ISC notice is carried at the top of classes/lan78xx/lan78xx.class.c.
+
+  classes/massstorage/mounter - a git submodule
+  (https://github.com/rondoval/mounter, branch neptune-fixes): a fork of the
+  generic autoboot/automount RDB/MBR/GPT parser and mounter from a4091.device
+  (https://github.com/A4091/mounter). Copyright 2021-2022 Toni Wilen (extended by Stefan Reinauer and
+  Matt Harlum), distributed under the 2-clause BSD licence. Its own licence
+  travels with the submodule - see the submodule's README.
+
+  tools/mkv - a git submodule (https://github.com/rondoval/mkv-writer), linked
+  into USBVideo: Copyright (c) 2026, rondoval, under the 3-clause BSD licence;
+  see its LICENSE. Its EBML writing comes from libvpx v1.3.0, whose notice
+  follows, as binaries must carry it:
+
+    Copyright (c) 2010, The WebM Project authors. All rights reserved.
+
+    Redistribution and use in source and binary forms, with or without
+    modification, are permitted provided that the following conditions are
+    met:
+
+      * Redistributions of source code must retain the above copyright
+        notice, this list of conditions and the following disclaimer.
+
+      * Redistributions in binary form must reproduce the above copyright
+        notice, this list of conditions and the following disclaimer in
+        the documentation and/or other materials provided with the
+        distribution.
+
+      * Neither the name of Google, nor the WebM Project, nor the names
+        of its contributors may be used to endorse or promote products
+        derived from this software without specific prior written
+        permission.
+
+    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+    "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+    LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+    A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+    HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+    SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+    LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+    DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+    THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+    (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+    OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+----------------------------------------------------------------------------
+
+Third-party artwork
+-------------------
+
+  dist/icons/NeptuneUSB.png and dist/icons/USBEject.png (and the generated
+  dist/NeptuneUSB.info and dist/USBEject.info, packaged as Prefs/NeptuneUSB.info
+  and WBStartup/USBEject.info) are the Trident icon from the AROS "Gorilla"
+  icon set, which is distributed under the terms of the GNU General Public
+  License. Those icon files are therefore licensed under the GPL; the rest of
+  this distribution remains under the AROS Public License (aggregation of
+  separate works).
+  Source: https://github.com/aros-development-team/AROS
+          images/IconSets/Gorilla/Icons/Medium/AROS/Prefs/Trident.png
+
+  dist/icons/def_Neptune.png and dist/datatypes/Neptune.dtd (and the generated
+  dist/def_Neptune.info and dist/datatypes/Neptune) are derived from def_PSD.png
+  and PSD.dtd in the Poseidon sources (rom/usb/trident), under the AROS Public
+  License as above.
+
+----------------------------------------------------------------------------
+
+Runtime dependency (not redistributed)
+--------------------------------------
+
+  The Neptune USB preferences program and the per-class configuration dialogs use
+  Magic User Interface (MUI). MUI is required at run time but is NOT part of
+  this distribution. MUI is (C) Copyright 1992-2006 Stefan Stuntz and
+  (C) Copyright 2006 onwards the MUI developers (Thore Boeckelmann, Jens Maus).
+  Building from source additionally uses the MUI developer SDK, which is covered
+  by the MUI developer archive's own terms (free redistribution, not for profit,
+  copyrights preserved).

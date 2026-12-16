@@ -6,6 +6,7 @@
 #include <string.h>
 #include "support.h"
 #include "frf_usb.h"
+#include "native/frf_amiga_keymap.h"
 #include "frf_usb_mass.h"
 #include "frf_pad_diag.h"
 #ifdef FRF_USB_PASSIVE_TEST
@@ -121,7 +122,7 @@ int frf_usb_event_pop(struct frf_usb_event *out)
 /* Keyboard: USB HID usage -> Amiga raw key                                  */
 /* ------------------------------------------------------------------------- */
 
-static uint8_t last_mod, last_keys[6];
+static uint8_t last_mod, last_keys[6], caps_latched;
 static volatile uint8_t lock_led_mask;
 static volatile uint8_t lock_led_pending;
 static volatile uint8_t host_reboot_pending;
@@ -187,7 +188,7 @@ static uint8_t hid_to_amiga(uint8_t h)
     case 0x36: return 0x38;                       /* , */
     case 0x37: return 0x39;                       /* . */
     case 0x38: return 0x3a;                       /* / */
-    case 0x39: return 0x62;                       /* Caps Lock */
+    /* CapsLock: dedicated edge/latch logic, no regular up/down. */
 
     case 0x3a: return 0x50; case 0x3b: return 0x51;
     case 0x3c: return 0x52; case 0x3d: return 0x53;
@@ -215,6 +216,7 @@ static uint8_t hid_to_amiga(uint8_t h)
     case 0x5f: return 0x3d; case 0x60: return 0x3e; case 0x61: return 0x3f;
     case 0x62: return 0x0f;                       /* KP 0 */
     case 0x63: return 0x3c;                       /* KP . */
+    case 0x65: return 0x66;                       /* Menu -> Left Amiga */
     default:   return 0xff;
     }
 }
@@ -232,20 +234,20 @@ static void emit_key(uint8_t raw, int up)
         frf_vcia_keyboard_raw((uint8_t)(raw | (up ? 0x80u : 0u)));
 }
 
+static void frf_legacy_mod_emit(void *ctx,uint8_t raw)
+{
+    (void)ctx;
+    emit_key(raw,0);
+}
 static void key_raw(unsigned char mod, const unsigned char keys[6])
 {
 #ifdef FRF_USB_PASSIVE_TEST
     frf_post_native_usb_key();
 #endif
     /* USB modifier bits: LCtrl,LShift,LAlt,LGUI,RCtrl,RShift,RAlt,RGUI. */
-    static const uint8_t modraw[8] = {
-        0x63, 0x60, 0x64, 0x66, 0x7d, 0x61, 0x65, 0x67
-    };
-
-    uint8_t changed = (uint8_t)(mod ^ last_mod);
-    for (int b = 0; b < 8; ++b)
-        if (changed & (1u << b))
-            emit_key(modraw[b], !(mod & (1u << b)));
+    /* Shared RCtrl->Right Amiga mapping, distinct from LCtrl.
+       Modifiers with two physical inputs are merged before release. */
+    frf_amiga_mod_delta(last_mod,mod,frf_legacy_mod_emit,0);
 
     for (int i = 0; i < 6; ++i) {
         uint8_t k = last_keys[i];
@@ -253,7 +255,7 @@ static void key_raw(unsigned char mod, const unsigned char keys[6])
 
         /* USB Num/Scroll Lock are host keyboard concepts; classic Amiga has no
            corresponding raw keys. Caps Lock is a real Amiga key ($62). */
-        if (k == 0x53 || k == 0x47) continue;
+        if (k == 0x53 || k == 0x47 || k == 0x39) continue;
         emit_key(hid_to_amiga(k), 1);
     }
 
@@ -279,9 +281,11 @@ static void key_raw(unsigned char mod, const unsigned char keys[6])
         }
 
         if (k == 0x39) {
-            lock_led_mask ^= LED_CAPS_LOCK;
-            lock_led_pending = 1;
-            emit_key(0x62, 0);
+            uint8_t raw=frf_amiga_caps_toggle(&caps_latched);
+            if(caps_latched)lock_led_mask|=LED_CAPS_LOCK;
+            else lock_led_mask&=(uint8_t)~LED_CAPS_LOCK;
+            lock_led_pending=1;
+            emit_key(raw,0);
             continue;
         }
         if (k == 0x53) {

@@ -8,6 +8,8 @@
 */
 
 #include <stdint.h>
+#include "frf_osd_hotkey_latch.h"
+#include "frf_vc4_storm125_focus_notice.h"
 #ifdef AGA_PISTORM
 #include "aga_glue.h"
 #ifdef FRF_SNAP_DEV_CAPTURE
@@ -22,13 +24,22 @@ void aga_hdmi_fx_value(int v);
 void aga_hdmi_fx_param(int k);
 void aga_hdmi_voice_param(int k);
 
+static frf_vc4_focus_notice frf_vc4_focus_observed;
 static int frf_virtual_aga_picture_write(uint64_t far, int size, uint64_t raw)
 {
     if (far != 0xDFF1F2u || size != 2) return 0;
     uint32_t v = (uint32_t)raw & 0xffffu;
+    /* Upstream AGA-STORM 1.125 VideoCore.card sends this from SetSwitch
+     * on VC4 and VC6. Acknowledge the new message, retain diagnostic
+     * state, and leave HVS output ownership with existing stable-list
+     * detection; no RTG steal during WHDLoad blank or reset. */
+    if(frf_vc4_focus_accept(&frf_vc4_focus_observed,(uint16_t)v))
+        return 1;
 #ifdef FRF_SNAP_DEV_CAPTURE
     /* Diagnostic only; explicit request, no guest-memory restore. */
     if(v==0x5CFDu){frf_snap_query=1;return 1;}
+    if(v==0x5CFCu){frf_snap_query=2;return 1;} /* dirty 1..4 */
+    if(v==0x5CFBu){frf_snap_query=3;return 1;} /* used 1..4 */
     if(v==0x5CFEu){frf_snap_request_capture();return 1;}
     if((v&0xFFE2u)==0x5C80u || (v&0xFFF2u)==0x5CA0u){
         frf_snap_protocol_word(v);return 1;
@@ -461,7 +472,8 @@ static uint32_t frf_kbd_drop;
 /* v1.121 OSD: USB CPU1 publishes raw codes here. The virtual AGA
  * guest CPU drains them and calls aga_osd_key outside the CIA lock.
  * This keeps ARM video/OSD operations off the TinyUSB host core. */
-static volatile uint32_t frf_osd_hotkey_requests,frf_osd_hotkey_seen;
+static volatile uint32_t frf_osd_hotkey_requests;
+static frf_osd_hotkey_latch frf_osd_latch;
 /* Cross-core guest reset requests: CPU1 HID / core0 OSD -> core0 MainLoop.
  * This never reboots the Raspberry Pi itself. */
 /* CIA-B /FLAG from virtual floppy INDEX or change edge. These can
@@ -821,15 +833,19 @@ void frf_vcia_service(void)
         if(code==0x7eu)continue;
         frf_vcia_keyboard_now((uint8_t)raw);
     }
+    /* RC9: HID press is never discarded during the short HVS handoff when
+     * the native-video active flag may not yet reflect the next frame.
+     * Accept on native output, otherwise expire within 500ms on desktop.
+     * No OSD drawing from USB Core1; menu stays on guest/AGA service core.
+     */
     uint32_t requested=__atomic_load_n(&frf_osd_hotkey_requests,__ATOMIC_ACQUIRE);
-    if(requested!=frf_osd_hotkey_seen) {
-        frf_osd_hotkey_seen=requested;
-        if(aga_osd_keyboard_active()) {
-            aga_osd_shortcut();
-            __atomic_add_fetch(&frf_osd_hotkey_accepted,1u,__ATOMIC_RELAXED);
-        } else {
-            kprintf("[FRF OSD] hotkey outside native AGA output (%u)\n",requested);
-        }
+    int osd_event=frf_osd_hotkey_step(&frf_osd_latch,requested,
+        aga_osd_keyboard_active(),frf_cntvct(),frf_cntfrq());
+    if(osd_event>0) {
+        aga_osd_shortcut();
+        __atomic_add_fetch(&frf_osd_hotkey_accepted,1u,__ATOMIC_RELAXED);
+    } else if(osd_event<0) {
+        kprintf("[FRF OSD] F12 expired while RTG owns HDMI (%u)\n",requested);
     }
     if(__atomic_load_n(&aga_osd_pend,__ATOMIC_ACQUIRE))aga_osd_run();
     uint64_t now = frf_cntvct(), freq = frf_cntfrq();
@@ -1509,9 +1525,12 @@ int SYSReadValFromAddr(uint64_t *value, uint64_t *value2, int size, uint64_t far
     if (far == 0xDFF1F2 && size == 2) {
 #ifdef FRF_SNAP_DEV_CAPTURE
         if(frf_snap_query){
+            unsigned query=frf_snap_query;
             frf_snap_query=0;
             int st=frf_snap_slot_status();
-            *value=frf_snap_status_word(st,frf_snap_slot_count());
+            *value=query==2?frf_snap_dirty_mask():
+                   query==3?frf_snap_used_mask():
+                   frf_snap_status_word(st,frf_snap_slot_count());
             return 1;
         }
 #endif

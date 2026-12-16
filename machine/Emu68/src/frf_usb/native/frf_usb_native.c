@@ -74,8 +74,11 @@ void frf_native_usb_keyboard_boot_report(const uint8_t report[8])
    than leaving the last pressed key held indefinitely by AmigaOS. */
 void frf_native_usb_keyboard_force_release(void)
 {
-    static const uint8_t all_up[8]={0};
-    frf_native_keyboard_report(&native_keyboard,all_up,native_key_emit,0);
+    frf_native_keyboard_disconnect(&native_keyboard,native_key_emit,0);
+}
+uint8_t frf_native_usb_keyboard_led_mask(void)
+{
+    return native_keyboard.caps_latched?2u:0u; /* HID Output: Caps LED bit1 */
 }
 void frf_native_usb_keyboard_stats(uint32_t out[5])
 {

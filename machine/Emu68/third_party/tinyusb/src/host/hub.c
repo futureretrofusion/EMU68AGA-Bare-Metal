@@ -36,6 +36,8 @@ typedef struct {
 
   uint8_t poll_failed_count; // consecutive failed status-change interrupt polls
   uint8_t recover_port;      // last status read by the recovery: 0 = hub, 1..bNbrPorts = port
+  uint8_t initial_scan_port; // one-shot, sequential port scan after power-good
+  uint8_t status_bytes;      // width of hub change bitmap (ports 0..bNbrPorts)
 } hub_interface_t;
 
 typedef struct {
@@ -247,7 +249,8 @@ bool hub_edpt_status_xfer(uint8_t daddr) {
 
   TU_VERIFY(p_hub->ep_in != 0); // closed
   TU_VERIFY(usbh_edpt_claim(daddr, p_hub->ep_in));
-  if (!usbh_edpt_xfer(daddr, p_hub->ep_in, p_epbuf->status_change, 1)) {
+  // USB hub interrupt bitmap is ceil((number_of_ports+1) / 8), not always 1 byte.
+  if (!usbh_edpt_xfer(daddr, p_hub->ep_in, p_epbuf->status_change, p_hub->status_bytes)) {
     usbh_edpt_release(daddr, p_hub->ep_in);
     return false;
   }
@@ -261,6 +264,10 @@ bool hub_edpt_status_xfer(uint8_t daddr) {
 static void config_set_port_power (tuh_xfer_t* xfer);
 static void config_port_power_complete (tuh_xfer_t* xfer);
 static void config_get_hub_descriptor(tuh_xfer_t* xfer);
+static void hub_scan_next(uintptr_t);
+static void hub_scan_status(tuh_xfer_t*);
+static void hub_scan_cleared(tuh_xfer_t*);
+extern void frf_pi3_hub_scan_trace(uint8_t,uint8_t,uint16_t,uint16_t);
 
 bool hub_set_config(uint8_t daddr, uint8_t itf_num) {
   hub_interface_t* p_hub = get_hub_itf(daddr);
@@ -301,6 +308,10 @@ static void config_set_port_power (tuh_xfer_t* xfer) {
   hub_desc_cs_t const* desc_hub = (hub_desc_cs_t const*) p_epbuf->ctrl_buf;
   p_hub->bNbrPorts = desc_hub->bNbrPorts;
   p_hub->bPwrOn2PwrGood_2ms = desc_hub->bPwrOn2PwrGood;
+  // The existing TinyUSB endpoint buffer reserves four bytes for hub change
+  // bits, sufficient for up to 31 ports, with bit zero for hub status.
+  TU_ASSERT(p_hub->bNbrPorts >= 1u && p_hub->bNbrPorts <= 31u, );
+  p_hub->status_bytes = (uint8_t)((p_hub->bNbrPorts + 8u) / 8u);
 
   // May need to GET_STATUS
 
@@ -317,18 +328,88 @@ static void config_port_power_complete (tuh_xfer_t* xfer) {
 
   uint8_t const current_port=(uint8_t)tu_le16toh(xfer->setup->wIndex);
   if (current_port == p_hub->bNbrPorts) {
-    // All ports are power -> queue notification status endpoint and
-    // complete the SET CONFIGURATION
-    if (!hub_edpt_status_xfer(daddr)) {
-      TU_MESS_FAILED();
-      TU_BREAKPOINT();
+    // Enumeration of devices connected before hub power-up can otherwise
+    // miss its port-change event, especially on Pi3B/B+ and external hubs.
+    // Wait for the hub's descriptor-defined power-good delay, then perform
+    // serialized GET_STATUS on each downstream port before starting IRQ polls.
+    p_hub->initial_scan_port = 0;
+    const uint32_t settle_ms = (uint32_t)p_hub->bPwrOn2PwrGood_2ms * 2u + 25u;
+    if (!usbh_defer_func_ms_async(settle_ms, hub_scan_next, daddr)) {
+      // Do not strand hub configuration if the defer queue is full.
+      if (!hub_edpt_status_xfer(daddr)) TU_MESS_FAILED();
+      usbh_driver_set_config_complete(daddr, p_hub->itf_num);
     }
-    usbh_driver_set_config_complete(daddr, p_hub->itf_num);
   } else {
     // power next port
     uint8_t const hub_port = (uint8_t)(current_port + 1u);
     hub_port_set_feature(daddr, hub_port, HUB_FEATURE_PORT_POWER, config_port_power_complete, 0);
   }
+}
+
+// One-shot powered-port scan. Works for both Pi3B/B+ internal hubs and
+// external multiport hubs. The hub's EP0 is shared, so only one status/clear
+// request may be outstanding at any time. Normal interrupt polling starts only
+// after scanning all ports. Device attach events use the existing TinyUSB
+// enumerator and therefore do not bypass TT/split transaction handling.
+static void hub_scan_finish(uint8_t daddr) {
+  hub_interface_t* h = get_hub_itf(daddr);
+  if (!h->ep_in) return; // hub unplugged during deferred enumeration
+  h->initial_scan_port = 0;
+  if (!hub_edpt_status_xfer(daddr)) TU_MESS_FAILED();
+  usbh_driver_set_config_complete(daddr, h->itf_num);
+}
+static void hub_scan_attach(uint8_t daddr, uint8_t port) {
+  const hcd_event_t event = {
+    .rhport = usbh_get_rhport(daddr),
+    .event_id = HCD_EVENT_DEVICE_ATTACH,
+    .connection = {.hub_addr = daddr, .hub_port = port}
+  };
+  hcd_event_handler(&event, false);
+}
+static void hub_scan_next(uintptr_t hub_param) {
+  const uint8_t daddr = (uint8_t)hub_param;
+  hub_interface_t* h = get_hub_itf(daddr);
+  if (!h->ep_in) return;
+  if (++h->initial_scan_port > h->bNbrPorts) {
+    hub_scan_finish(daddr);
+    return;
+  }
+  const uint8_t port = h->initial_scan_port;
+  if (!hub_port_get_status(daddr, port, NULL, hub_scan_status, port)) {
+    // A busy/failed EP0 transaction must not leave hub config incomplete.
+    hub_scan_finish(daddr);
+  }
+}
+static void hub_scan_status(tuh_xfer_t* xfer) {
+  const uint8_t daddr = xfer->daddr, port = (uint8_t)xfer->user_data;
+  hub_interface_t* h = get_hub_itf(daddr);
+  if (!h->ep_in) return;
+  if (xfer->result == XFER_RESULT_SUCCESS) {
+    const hub_port_status_response_t* ps = get_port_status(daddr);
+    const uint16_t status = frf_hub_status_bits(ps);
+    const uint16_t change = frf_hub_change_bits(ps);
+    frf_pi3_hub_scan_trace(daddr,port,status,change);
+    if (change & 1u) {
+      // Clear the latched connection-change first to avoid duplicate attach.
+      if (hub_port_clear_feature(daddr, port, HUB_FEATURE_PORT_CONNECTION_CHANGE,
+                                 hub_scan_cleared, (uintptr_t)(port | ((status & 1u) ? 0x100u : 0u)))) {
+        return;
+      }
+    } else if (status & 1u) {
+      hub_scan_attach(daddr, port);
+    }
+  } else {
+    frf_pi3_hub_scan_trace(daddr,port,0xfffeu,(uint16_t)xfer->result);
+  }
+  hub_scan_next(daddr);
+}
+static void hub_scan_cleared(tuh_xfer_t* xfer) {
+  const uint8_t daddr = xfer->daddr;
+  if (!get_hub_itf(daddr)->ep_in) return;
+  const uint8_t port = (uint8_t)xfer->user_data;
+  if (xfer->result == XFER_RESULT_SUCCESS && (xfer->user_data & 0x100u))
+    hub_scan_attach(daddr, port);
+  hub_scan_next(daddr);
 }
 
 //--------------------------------------------------------------------+
@@ -356,9 +437,13 @@ bool hub_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t 
     p_hub->poll_failed_count = 0;
     hub_epbuf_t *p_epbuf = get_hub_epbuf(daddr);
     const uint8_t status_change = p_epbuf->status_change[0];
+    bool any_change = false;
+    for (uint8_t i=0; i<p_hub->status_bytes; i++) {
+      if (p_epbuf->status_change[i]) any_change = true;
+    }
     TU_LOG_DRV("  Hub Status Change = 0x%02X\r\n", status_change);
 
-    if (status_change == 0) {
+    if (!any_change) {
       // The status change event was neither for the hub, nor for any of its ports.
       // This shouldn't happen, but it does with some devices. Re-Initiate the interrupt poll.
       processed = false;
@@ -368,7 +453,7 @@ bool hub_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t 
     } else {
       // Hub bits 1 to n are hub port events
       for (uint8_t port=1; port <= p_hub->bNbrPorts; port++) {
-        if (tu_bit_test(status_change, port)) {
+        if (p_epbuf->status_change[port / 8u] & (uint8_t)(1u << (port % 8u))) {
           processed = hub_port_get_status(daddr, port, NULL, process_new_status, STATE_CLEAR_CHANGE);
           break; // after completely processed one port, we will re-queue the status poll and handle next one
         }

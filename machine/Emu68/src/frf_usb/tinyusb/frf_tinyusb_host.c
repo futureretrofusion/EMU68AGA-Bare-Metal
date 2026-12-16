@@ -14,6 +14,7 @@
 #include "../frf_pi4_mouse_bridge.h"
 #include "../frf_r22_input_diag.h"
 #include "frf_r23_keyboard_guard.h"
+#include "../neptune/frf_neptune_config.h"
 
 #include "host/hcd.h"
 #include "class/hid/hid_host.h"
@@ -26,6 +27,7 @@ extern volatile uint8_t frf_usb_mouse_seen;
 extern volatile uint8_t frf_usb_mouse_buttons;
 extern void frf_native_usb_keyboard_boot_report(const uint8_t report[8]);
 extern void frf_native_usb_keyboard_force_release(void);
+extern uint8_t frf_native_usb_keyboard_led_mask(void);
 extern void frf_native_usb_keyboard_stats(uint32_t out[5]);
 extern void frf_vcia_keyboard_stats(uint32_t*,uint32_t*,uint32_t*,
                                     uint32_t*,uint32_t*);
@@ -113,6 +115,83 @@ static volatile uint32_t frf_usb_hid_keyboard,frf_usb_hid_mouse,frf_usb_storage;
 static volatile uint32_t frf_usb_hid_interfaces;
 static uint32_t post_hub_seen,post_last_vidpid;
 static uint32_t post_hub_addresses;
+// One-shot diagnostic from hub.c generic power-good scan: same encoding as
+// the 14 Dec Pi3B+ LAN7515 RC4 test (port[31:24], status[23:8], change[7:0]).
+static volatile uint32_t frf_hub_scan_last;
+/* RC17: each hub (17..20) retains an 8-port snapshot:
+ * bits 24..31 USB hub address; 16..23 scan-failure port bitmap;
+ * 8..15 powered port bitmap; 0..7 connected port bitmap.
+ * This is a *snapshot* of power-good scan, not a connection-change log.
+ * The last port alone (RC16) cannot diagnose a multiport external hub. */
+static volatile uint32_t frf_hub_ports[4];
+static volatile uint32_t frf_rc17_switch_iface,frf_rc17_switch_bind;
+static volatile uint32_t frf_rc17_last_unbound,frf_rc17_msc_iface;
+static volatile uint32_t frf_rc17_ifaces_scanned;
+void frf_rc17_interface_trace(uint8_t addr,uint16_t vid,uint16_t pid,
+    uint8_t itf,uint8_t cls,uint8_t sub,uint8_t proto,uint8_t bound,uint8_t drv)
+{
+    const uint32_t iface=((uint32_t)addr<<24)|
+                         ((uint32_t)itf<<16)|((uint32_t)cls<<8)|proto;
+    ++frf_rc17_ifaces_scanned;
+    if(vid==0x057eu && pid==0x2009u){
+        frf_rc17_switch_iface=iface;
+        frf_rc17_switch_bind=((uint32_t)sub<<24)|
+                             ((uint32_t)drv<<16)|
+                             (bound?0x00000002u:0x00000003u);
+    }
+    if(cls==8u)frf_rc17_msc_iface=iface;
+    if(!bound)frf_rc17_last_unbound=iface;
+}
+void frf_pi3_hub_scan_trace(uint8_t addr,uint8_t port,uint16_t status,uint16_t change)
+{
+    __atomic_store_n(&frf_hub_scan_last,
+        ((uint32_t)port<<24)|((uint32_t)status<<8)|(change&0xffu),__ATOMIC_RELAXED);
+    if(addr>16u && addr<=20u && port>=1u && port<=8u){
+        const unsigned slot=(unsigned)addr-17u,bit=(unsigned)port-1u;
+        uint32_t v=frf_hub_ports[slot],mask=1u<<bit;
+        v=(v&0x00ffffffu)|((uint32_t)addr<<24);
+        if(status==0xfffeu)v|=mask<<16;
+        else{
+            v&=~(mask<<16);
+            if(status&0x0100u)v|=mask<<8;else v&=~(mask<<8);
+            if(status&0x0001u)v|=mask;else v&=~mask;
+        }
+        frf_hub_ports[slot]=v;
+    }
+    kprintf("[PI3-HUB] addr=%u port=%u status=%04x change=%04x\n",
+            addr,port,status,change);
+}
+uint32_t frf_pi3_hub_scan_state(void)
+{
+    return __atomic_load_n(&frf_hub_scan_last,__ATOMIC_RELAXED);
+}
+static uint32_t nep_cfg_ok,nep_cfg_bad;
+void frf_tinyusb_neptune_stats(uint32_t *ok,uint32_t *bad)
+{
+    *ok=__atomic_load_n(&nep_cfg_ok,__ATOMIC_RELAXED);
+    *bad=__atomic_load_n(&nep_cfg_bad,__ATOMIC_RELAXED);
+}
+int frf_tinyusb_neptune_header(const uint8_t *b,uint32_t received,uint32_t capacity,uint16_t *total)
+{
+    int rc=frf_nep_config_header(b,received,capacity,total);
+    if(rc)__atomic_add_fetch(&nep_cfg_bad,1,__ATOMIC_RELAXED);
+    return rc==FRF_NEP_DESC_OK;
+}
+int frf_tinyusb_neptune_validate(uint8_t addr,const uint8_t *b,uint32_t received,uint32_t capacity)
+{
+    frf_nep_config_summary s;
+    int rc=frf_nep_config_scan(b,received,capacity,&s);
+    if(rc){
+        __atomic_add_fetch(&nep_cfg_bad,1,__ATOMIC_RELAXED);
+        kprintf("[NEP] addr=%u descriptor rejected rc=%d received=%u\n",addr,rc,received);
+        return 0;
+    }
+    __atomic_add_fetch(&nep_cfg_ok,1,__ATOMIC_RELAXED);
+    kprintf("[NEP] addr=%u cfg=%u bytes=%u itf=%u alt=%u ep=%u HID=%u MSC=%u AUD=%u HUB=%u VEN=%u\n",
+       addr,s.value,s.total,s.interfaces,s.alternate,s.endpoints,s.hid,s.msc,s.audio,s.hub,s.vendor);
+    return 1;
+}
+
 void tuh_enum_descriptor_device_cb(uint8_t addr,const tusb_desc_device_t *d)
 {
     const uint8_t *b=(const uint8_t*)d;
@@ -219,6 +298,50 @@ static volatile uint32_t frf_usb_reports,frf_usb_enumerations;
 static volatile uint32_t frf_r23_keyboard_report_ok,frf_r23_gamepad_kbd_blocked;
 static volatile uint32_t frf_r23_malformed_kbd,frf_r23_keyboard_last;
 static volatile uint32_t frf_r23_keyboard_last_mount;
+/* USB HID output report with a persistent DMA-safe buffer. Queue the Caps
+ * LED change from the keyboard callback; submit on CPU1 outside the HID IN
+ * callback. Keyboard without LED report gets 3 tries only, never blocks input.
+ * HID bit 1 = Caps Lock, mirrors the virtual Amiga's mechanical latch. */
+static struct {
+    uint8_t addr,idx,desired,wire,done,busy,pending,tries;
+    uint32_t last_ms;
+} frf_kbd_led;
+void tuh_hid_set_report_complete_cb(uint8_t addr,uint8_t idx,
+                                     uint8_t report_id,uint8_t type,uint16_t len)
+{
+    (void)report_id;
+    if(addr!=frf_kbd_led.addr || idx!=frf_kbd_led.idx ||
+       type!=HID_REPORT_TYPE_OUTPUT || !frf_kbd_led.busy)return;
+    frf_kbd_led.busy=0;
+    if(len==1u){
+        frf_kbd_led.done=frf_kbd_led.wire;
+        frf_kbd_led.tries=0;
+        frf_kbd_led.pending=(frf_kbd_led.done!=frf_kbd_led.desired);
+    }else if(frf_kbd_led.tries>=3u) {
+        frf_kbd_led.pending=0; /* unsupported: do not hammer USB control EP */
+    }else {
+        frf_kbd_led.pending=1;
+    }
+}
+static void frf_kbd_led_service(void)
+{
+    if(!frf_kbd_led.pending||frf_kbd_led.busy||!frf_kbd_led.addr)return;
+    const uint32_t now=tusb_time_millis_api();
+    if((uint32_t)(now-frf_kbd_led.last_ms)<150u)return;
+    frf_kbd_led.last_ms=now;
+    if(!tuh_hid_mounted(frf_kbd_led.addr,frf_kbd_led.idx)){
+        frf_kbd_led.pending=0;return;
+    }
+    frf_kbd_led.wire=frf_kbd_led.desired;
+    if(tuh_hid_set_report(frf_kbd_led.addr,frf_kbd_led.idx,0,
+                          HID_REPORT_TYPE_OUTPUT,&frf_kbd_led.wire,1u)){
+        frf_kbd_led.busy=1;
+        frf_kbd_led.tries++;
+    }else if(++frf_kbd_led.tries>=3u){
+        frf_kbd_led.pending=0;
+    }
+}
+
 
 /* Record RAW successful USB HID packets before any gamepad decoder.
    This identifies controller-synced-but-not-delivered failures. */
@@ -340,6 +463,19 @@ void frf_pi3_trace_xfer(uint32_t raw,uint32_t size,uint32_t packets,
 }
 static volatile uint32_t frf_enum_fail_state,frf_enum_fail_result;
 static volatile uint32_t frf_enum_failed_xfers,frf_enum_success_xfers;
+/* Non-invasive, CPU1-owned topology telemetry for the POST screenshot. */
+void frf_rc17_usb_snapshot(uint32_t out[11]){
+    if(!out)return;
+    out[0]=frf_rc17_switch_iface;
+    out[1]=frf_rc17_switch_bind;
+    out[2]=frf_rc17_last_unbound;
+    out[3]=frf_rc17_msc_iface;
+    out[4]=((frf_enum_fail_state&0xffffu)<<16)|
+           (frf_enum_fail_result&0xffffu);
+    out[5]=frf_rc17_ifaces_scanned;
+    for(unsigned i=0;i<4u;i++)out[6u+i]=frf_hub_ports[i];
+    out[10]=frf_enum_failed_xfers;
+}
 
 /* Called from TinyUSB's actual USB enumeration transfer completion,
    never from a synthetic test or timed retry. */
@@ -497,6 +633,14 @@ void tuh_hid_mount_cb(uint8_t addr,uint8_t idx,
         if(v!=0x057eu || p!=0x2009u) {
             frf_usb_hid_keyboard++;
             frf_r23_keyboard_last_mount=((uint32_t)addr<<16)|idx;
+            frf_kbd_led.addr=addr;
+            frf_kbd_led.idx=idx;
+            frf_kbd_led.desired=frf_native_usb_keyboard_led_mask();
+            frf_kbd_led.done=0xffu; /* uninitialised */
+            frf_kbd_led.busy=0;
+            frf_kbd_led.pending=1;
+            frf_kbd_led.tries=0;
+            frf_kbd_led.last_ms=tusb_time_millis_api()-150u;
         } else ++frf_r23_gamepad_kbd_blocked;
     }
     else if(protocol==HID_ITF_PROTOCOL_MOUSE) {
@@ -536,6 +680,9 @@ void tuh_hid_umount_cb(uint8_t addr,uint8_t idx)
     if(frf_r23_keyboard_last_mount==(((uint32_t)addr<<16)|idx)) {
         frf_native_usb_keyboard_force_release();
         frf_r23_keyboard_last_mount=0u;
+        frf_kbd_led.addr=0;
+        frf_kbd_led.pending=0;
+        frf_kbd_led.busy=0;
     }
     if(frf_r26_receiver_addr==addr && idx==frf_r26_receiver_idx)frf_r26_ctlpending=0;
     frf_tinyusb_pad_unmount(addr,idx);
@@ -636,6 +783,14 @@ void tuh_hid_report_received_cb(uint8_t addr,uint8_t idx,
         (void)tuh_vid_pid_get(addr,&vid,&pid);
         if(frf_r23_keyboard_allowed(vid,pid,protocol,len)) {
             frf_native_usb_keyboard_boot_report(data);
+            {
+                const uint8_t leds=frf_native_usb_keyboard_led_mask();
+                if(leds!=frf_kbd_led.desired){
+                    frf_kbd_led.desired=leds;
+                    frf_kbd_led.pending=1;
+                    frf_kbd_led.tries=0;
+                }
+            }
             ++frf_usb_reports;
             ++frf_r23_keyboard_report_ok;
             frf_r23_keyboard_last=((uint32_t)addr<<16)|idx;
@@ -810,6 +965,7 @@ void frf_tinyusb_host_main(void)
         }
 
         frf_hid_watch_retry(); /* R38: recover ALL idle HID IN endpoints */
+        frf_kbd_led_service();  /* RC7: sync Caps LED without blocking HID IN */
         /* USPi USBGamePadDeviceGetReport fallback, only when the exact
            receiver has not produced interrupt-IN packets recently. */
         const uint32_t ctl_now=tusb_time_millis_api();

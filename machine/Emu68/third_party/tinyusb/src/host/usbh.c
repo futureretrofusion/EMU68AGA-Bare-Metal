@@ -166,7 +166,10 @@ static osal_queue_t _usbh_q;
 
 #if CFG_TUH_HUB
 // Deferred attachment queue, only needed when using hub
-OSAL_QUEUE_DEF(usbh_int_set, _usbh_daqdef, CFG_TUH_HUB, hcd_event_t);
+/* RC15: RC14 power-good scan emits one deferred attach per *device*, not
+ * one per hub. A Pi3B+ onboard hub plus an external hub may discover >4
+ * ports before enumeration completes. Size the queue for device slots. */
+OSAL_QUEUE_DEF(usbh_int_set, _usbh_daqdef, CFG_TUH_DEVICE_MAX, hcd_event_t);
 static osal_queue_t _usbh_daq;
 #endif
 
@@ -2147,14 +2150,21 @@ static void process_enumeration(tuh_xfer_t *xfer) {
     case ENUM_GET_FULL_CONFIG_DESC: {
       uint8_t const* desc_config = _usbh_epbuf.ctrl;
 
+#ifdef FRF_USB_TINYUSB
+      extern int frf_tinyusb_neptune_header(const uint8_t*,uint32_t,uint32_t,uint16_t*);
+      uint16_t total_len=0;
+      if(xfer->result != XFER_RESULT_SUCCESS ||
+         !frf_tinyusb_neptune_header(desc_config,xfer->actual_len,CFG_TUH_ENUMERATION_BUFSIZE,&total_len)){
+        is_enum_failed=true;
+        break;
+      }
+#else
       // Use offsetof to avoid pointer to the odd/misaligned address
       uint16_t const total_len = tu_le16toh(tu_unaligned_read16(desc_config + offsetof(tusb_desc_configuration_t, wTotalLength)));
-
-      // TODO not enough buffer to hold configuration descriptor
       TU_ASSERT(total_len <= CFG_TUH_ENUMERATION_BUFSIZE,);
-
-      // Get full configuration descriptor
-      uint8_t const config_idx = (uint8_t) tu_le16toh(xfer->setup->wIndex);
+#endif
+      // GET_DESCRIPTOR index is low byte of wValue, not wIndex.
+      uint8_t const config_idx = (uint8_t) tu_le16toh(xfer->setup->wValue);
       TU_LOG_USBH("Get Configuration[%u] Descriptor\r\n", config_idx);
       is_enum_failed = !tuh_descriptor_get_configuration(daddr, config_idx, _usbh_epbuf.ctrl, total_len,
                                                          process_enumeration, ENUM_SET_CONFIG);
@@ -2162,12 +2172,21 @@ static void process_enumeration(tuh_xfer_t *xfer) {
     }
 
     case ENUM_SET_CONFIG: {
-      uint8_t config_idx = (uint8_t) tu_le16toh(xfer->setup->wIndex);
+      uint8_t config_idx = (uint8_t) tu_le16toh(xfer->setup->wValue);
+#ifdef FRF_USB_TINYUSB
+      extern int frf_tinyusb_neptune_validate(uint8_t,const uint8_t*,uint32_t,uint32_t);
+      if(xfer->result != XFER_RESULT_SUCCESS ||
+         !frf_tinyusb_neptune_validate(daddr,_usbh_epbuf.ctrl,xfer->actual_len,CFG_TUH_ENUMERATION_BUFSIZE)){
+        is_enum_failed=true;
+        break;
+      }
+#endif
       if (tuh_enum_descriptor_configuration_cb(daddr, config_idx, (const tusb_desc_configuration_t*) _usbh_epbuf.ctrl)) {
-        is_enum_failed = !tuh_configuration_set(daddr, config_idx+1u, process_enumeration, ENUM_CONFIG_DRIVER);
+        // bConfigurationValue is not necessarily descriptor index + 1.
+        is_enum_failed = !tuh_configuration_set(daddr, _usbh_epbuf.ctrl[5], process_enumeration, ENUM_CONFIG_DRIVER);
       } else {
         config_idx++;
-        TU_ASSERT(config_idx < dev->desc_device.bNumConfigurations,);
+        if(config_idx >= dev->desc_device.bNumConfigurations){is_enum_failed=true;break;}
         TU_LOG_USBH("Get Configuration[%u] Descriptor (9 bytes)\r\n", config_idx);
         is_enum_failed = !tuh_descriptor_get_configuration(daddr, config_idx, _usbh_epbuf.ctrl, 9,
                                                            process_enumeration, ENUM_GET_FULL_CONFIG_DESC);
@@ -2188,7 +2207,10 @@ static void process_enumeration(tuh_xfer_t *xfer) {
 
       // Parse configuration & set up drivers
       // driver_open() must not make any usb transfer
-      TU_ASSERT(enum_parse_configuration_desc(daddr, (tusb_desc_configuration_t*) _usbh_epbuf.ctrl),);
+      if(!enum_parse_configuration_desc(daddr, (tusb_desc_configuration_t*) _usbh_epbuf.ctrl)){
+        is_enum_failed=true;
+        break;
+      }
 
       // Start the Set Configuration process for interfaces (itf = TUSB_INDEX_INVALID_8)
       // Since driver can perform control transfer within its set_config, this is done asynchronously.
@@ -2262,6 +2284,14 @@ static bool enum_parse_configuration_desc(uint8_t dev_addr, tusb_desc_configurat
     // uint16_t const drv_len = tu_desc_get_interface_total_len(desc_itf, assoc_itf_count, (uint16_t)
     // (desc_end-p_desc)); TU_ASSERT(drv_len >= sizeof(tusb_desc_interface_t));
 
+    // RC17: snapshot the exact HID/MSC class interface that was presented,
+    // before asking drivers to claim it. No USB requests or bindings added.
+#ifdef FRF_USB_TINYUSB
+    extern void frf_rc17_interface_trace(uint8_t,uint16_t,uint16_t,
+                  uint8_t,uint8_t,uint8_t,uint8_t,uint8_t,uint8_t);
+    const uint16_t rc17_vid=tu_le16toh(dev->desc_device.idVendor);
+    const uint16_t rc17_pid=tu_le16toh(dev->desc_device.idProduct);
+#endif
     // Find a driver for this interface
     const uint16_t remaining_len = (uint16_t)(desc_end - p_desc);
     uint8_t        drv_id;
@@ -2271,6 +2301,11 @@ static bool enum_parse_configuration_desc(uint8_t dev_addr, tusb_desc_configurat
         const uint16_t drv_len = driver->open(dev->bus_info.rhport, dev_addr, desc_itf, remaining_len);
         if ((sizeof(tusb_desc_interface_t) <= drv_len) && (drv_len <= remaining_len)) {
           // open successfully
+#ifdef FRF_USB_TINYUSB
+          frf_rc17_interface_trace(dev_addr,rc17_vid,rc17_pid,
+                desc_itf->bInterfaceNumber,desc_itf->bInterfaceClass,
+                desc_itf->bInterfaceSubClass,desc_itf->bInterfaceProtocol,1u,drv_id);
+#endif
           TU_LOG_USBH("  %s opened\r\n", driver->name);
 
           // bind found driver to all interfaces and endpoint within drv_len
@@ -2285,6 +2320,11 @@ static bool enum_parse_configuration_desc(uint8_t dev_addr, tusb_desc_configurat
 
     // no driver found
     if (drv_id == TOTAL_DRIVER_COUNT) {
+#ifdef FRF_USB_TINYUSB
+      frf_rc17_interface_trace(dev_addr,rc17_vid,rc17_pid,
+                desc_itf->bInterfaceNumber,desc_itf->bInterfaceClass,
+                desc_itf->bInterfaceSubClass,desc_itf->bInterfaceProtocol,0u,0xffu);
+#endif
       p_desc = tu_desc_next(p_desc); // skip this interface
       TU_LOG_USBH("[%u:%u] Interface %u: class = %u subclass = %u protocol = %u is not supported\r\n",
                   dev->bus_info.rhport, dev_addr, desc_itf->bInterfaceNumber, desc_itf->bInterfaceClass,

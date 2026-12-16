@@ -1,0 +1,18 @@
+FRF Pi3 AGA-STORM v1.125 SELECTIVE INTEGRATION
+================================================
+Upstream source reviewed: AGA-Storm_universal_v1.125.7z, 10 Dec 2026.
+Later upstream v1.125-1 package also reviewed, not merged wholesale.
+Baseline: FRF v1.124 RC4 + experimental standalone RC9-18 updates.
+Selected upstream code ports:
+- machine/core/src/playfield.c: mid-line DIW write comparator correction.
+- machine/Emu68/src/M68k_Translator.c: reverse-jump budget <= 0 stop.
+NOT included: complete upstream Xbox stack, native PiStorm USB/Bus,
+BLE, VC6 DMA RTG, PPC, RTGCACHE or all v1.125-1 fixes.
+FRF v1.125 RC19 is this standalone integration's version; Emu68 core
+remains 1.1.0-beta.1.
+RC18 USB hub keyboard and mouse coexistence tested on Pi3B; RC16
+LAN9514 USB ID_REV probe EC000002 tested physically, zero probe errors.
+Network link, MAC/PHY initialization, RX/TX, DHCP are NOT implemented.
+RC19 physical boot test pending.
+Credits: Michal Schulz/Emu68, Astair86/AGA-STORM, TinyUSB contributors.
+See machine/LICENSE, LICENSE-FRF.md and THIRD_PARTY_NOTICES.md.

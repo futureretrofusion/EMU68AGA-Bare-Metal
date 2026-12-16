@@ -13,6 +13,8 @@ int frf_snap_request_load(unsigned slot);
 unsigned frf_snap_slot_count(void);
 unsigned frf_snap_slot_used(unsigned slot);
 int frf_snap_slot_status(void);
+unsigned frf_snap_dirty_mask(void);
+unsigned frf_snap_used_mask(void);
 int frf_snap_capture_dispatch(void *ctx,size_t ctx_bytes,uint32_t pc,unsigned op);
 int frf_snap_cpu_validate(const void *current,const void *saved,size_t bytes,uint32_t pc);
 int frf_snap_cpu_address(uint32_t a,int stack);

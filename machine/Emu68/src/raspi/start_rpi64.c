@@ -226,6 +226,13 @@ void draw_logo(struct EmuLogo *logo, uint32_t start_x, uint32_t start_y)
    tools/mklogo_rgb.py bakes it in at release time. */
 static void draw_logo_rgb(uint32_t start_x, uint32_t start_y, uint32_t scale)
 {
+    /* The Pi3 720p splash is native 1280x720 (scale 1).
+     * Never draw beyond the framebuffer on alternate HDMI modes. */
+    if (!framebuffer || !pitch || !scale || pitch<fb_width*2u ||
+        start_x>=fb_width || start_y>=fb_height ||
+        (uint64_t)LOGO_AGA_RGB_WIDTH*scale>fb_width-start_x ||
+        (uint64_t)LOGO_AGA_RGB_HEIGHT*scale>fb_height-start_y)
+        return;
     /* svaki izvorni piksel postaje blok scale x scale: cjelobrojno skaliranje
        drži pixel slova verzije oštrima, a kernel mora nositi
        sliku samo u njezinoj maloj veličini */
@@ -245,13 +252,14 @@ static void draw_logo_rgb(uint32_t start_x, uint32_t start_y, uint32_t scale)
 }
 #endif
 
-/* EMU68AGA RC6 pre-boot POST overlay.
+/* EMU68AGA RC7 pre-boot POST overlay.
  * Replaces the non-descriptive milestone squares. This framebuffer is
  * exclusively a boot splash: never paint again after the 68k handoff.
  * CPU0/CPU1 callbacks may race during boot; a nonblocking lock protects
  * rectangle drawing and keeps USB callbacks responsive.
  */
-#define FRF_PI3_RELEASE_VERSION "1.124-Pi3 RC4 RTG"
+/* Generated from machine/VERSION by CMake. All boot/POST labels use it. */
+#include "frf_pi3_build_version.h"
 #define FRF_PI3_RELEASE_TITLE "FRF EMU68AGA Bare Metal v" FRF_PI3_RELEASE_VERSION
 static volatile uint32_t post_flags;
 static uint64_t post_start_tick;
@@ -362,6 +370,14 @@ static volatile uint32_t native_usb_live[16];
 
 #endif
 #define FRF_RELEASE_COMPACT_POST 1
+/* RC18B: normal cold boot uses ONLY the right-hand POST panel.
+ * USB address topology, LAN9514, RC17 hub and endpoint statistics are
+ * still captured, and many remain visible within the right POST.
+ * To restore the original central table for a dedicated diagnostics
+ * build, compile with -DFRF_PI3_VERBOSE_BOOT_USB_TABLE=1. */
+#ifndef FRF_PI3_VERBOSE_BOOT_USB_TABLE
+#define FRF_PI3_VERBOSE_BOOT_USB_TABLE 0
+#endif
 #if defined(FRF_USB_NATIVE_DWC2) && defined(FRF_USB_TINYUSB)
 static volatile uint32_t post_usb_summary[11];
 int frf_post_pi3_active(void){return !__atomic_load_n(&post_stop,__ATOMIC_ACQUIRE);}
@@ -382,7 +398,7 @@ static void post_value(unsigned x,unsigned y,const char *label,unsigned v)
 }
 static void post_expanded(uint32_t flags)
 {
-    const unsigned w=328,h=578,x=fb_width-w-18,y=18;
+    const unsigned w=328,h=fb_height>=682u?646u:578u,x=fb_width-w-18,y=18;
     const uint16_t white=0xffffu,green=0x07e0u,amber=0xffc0u,cyan=0x07ffu;
     unsigned a[11]; for(unsigned i=0;i<11;i++)a[i]=__atomic_load_n(&post_usb_summary[i],__ATOMIC_RELAXED);
     unsigned ns=__atomic_load_n(&native_usb_stage,__ATOMIC_ACQUIRE);
@@ -392,7 +408,7 @@ static void post_expanded(uint32_t flags)
     post_rect(x,y,2,h,cyan);post_rect(x+w-2,y,2,h,cyan);
     post_text(x+12,y+8,"EMU68AGA POST " __DATE__,white);
     post_text(x+12,y+28,"FRF v" FRF_PI3_RELEASE_VERSION,green);
-    post_text(x+12,y+48,"AGA-STORM 1.124 PARTIAL",amber);
+    post_text(x+12,y+48,"USB HUB / HID / MSC TEST",amber);
     post_text(x+12,y+68,"DWC2 / TINYUSB / CORE 1",cyan);
     post_rect(x+12,y+90,w-24,1,0x8410u);
     post_row(x+12,y+98,"AGA VIDEO",flags&2?"READY":"WAIT",flags&2?green:amber);
@@ -406,10 +422,19 @@ static void post_expanded(uint32_t flags)
     post_value(x+12,y+260,"ROOT HPRT:",a[6]);
     post_value(x+12,y+280,"DMA AHB:",native_usb_ahb_config);
     post_value(x+12,y+300,"STAGE DETAIL:",native_usb_detail);
+#ifdef FRF_USB_TINYUSB
+    uint32_t nc_ok=0,nc_bad=0;
+    extern void frf_tinyusb_neptune_stats(uint32_t*,uint32_t*);
+    frf_tinyusb_neptune_stats(&nc_ok,&nc_bad);
+    post_pair(x+12,y+320,"CFG OK:",nc_ok);
+    post_pair(x+168,y+320,"BAD:",nc_bad);
+#else
     post_value(x+12,y+320,"STAGE AUX:",native_usb_aux);
+#endif
     post_rect(x+12,y+342,w-24,1,0x8410u);
     post_pair(x+12,y+350,"MSC MOUNT:",a[7]);post_pair(x+168,y+350,"ENUM ERR:",a[8]);
-    post_value(x+12,y+370,"MSC BLOCKS:",a[9]);
+    extern uint32_t frf_pi3_hub_scan_state(void);
+    post_value(x+12,y+370,"HUB PORT TRACE:",frf_pi3_hub_scan_state());
     post_value(x+12,y+390,"LAST USB VIDPID:",a[10]);
     post_text(x+12,y+410,"MOUSE VIDPID:",white);
     uint32_t mid=0,e=0,len=0,mode=0,wr=0,wn=0;
@@ -435,9 +460,97 @@ static void post_expanded(uint32_t flags)
     if(post_time_valid&(1u<<5))post_dec(x+240,y+540,post_times[5],6,green);
     else post_text(x+240,y+540,"WAIT",amber);
     post_text(x+12,y+558,flags&(1u<<5)?"68K HANDOFF":"BOOT IN PROGRESS",green);
+    if(fb_height>=682u) {
+        uint32_t scsi[3]={0};
+        extern void frf_msc_probe_snapshot(uint32_t out[3]);
+        extern uint32_t frf_tinyusb_xpad_packets(void);
+        extern uint32_t frf_tinyusb_xpad_errors(void);
+        frf_msc_probe_snapshot(scsi);
+        post_value(x+12,y+580,"MSC SCSI STAGE:",scsi[0]);
+        post_pair(x+12,y+603,"MSC START:",scsi[2]);
+        post_pair(x+168,y+603,"MSC ERR:",scsi[1]);
+        post_pair(x+12,y+625,"XPAD RX:",frf_tinyusb_xpad_packets());
+        post_pair(x+168,y+625,"XPAD ERR:",frf_tinyusb_xpad_errors());
+    }
+#if FRF_PI3_VERBOSE_BOOT_USB_TABLE
+    if(x>=338u && fb_height>=620u) {
+        const unsigned px=x-318u,py=y, pw=302u, ph=338u;
+        post_rect(px,py,pw,ph,0);
+        post_rect(px,py,pw,2,cyan); post_rect(px,py+ph-2,pw,2,cyan);
+        post_rect(px,py,2,ph,cyan); post_rect(px+pw-2,py,2,ph,cyan);
+        post_text(px+10,py+10,"USB PHYSICAL DEVICE TABLE",white);
+        post_text(px+10,py+29,"D  VID:PID    FLAGS  INTERFACE",amber);
+        /* Only real mount/interface callbacks set these entries. */
+        unsigned shown=0;
+        for(unsigned a=1u;a<FRF_USB_ADDR_MAX && shown<10u;a++) {
+            const uint32_t fl=native_usb_addr[a].flags;
+            if(!fl) continue;
+            const unsigned yy=py+52u+shown*27u;
+            post_dec(px+10,yy,a,2,cyan);
+            post_hex(px+39,yy,native_usb_addr[a].id,8,cyan);
+            post_hex(px+146,yy,fl,2,green);
+            post_hex(px+187,yy,native_usb_addr[a].iface,8,cyan);
+            ++shown;
+        }
+        if(!shown) post_text(px+10,py+54,"NO CLASS/DEVICE MOUNTS",amber);
+        post_text(px+10,py+316,"F:01 DEV 02 HID 04 MSC 08 VEN",amber);
+#ifdef FRF_PI3_LAN9514_PROBE
+        post_rect(px,py+338,302u,120u,0x0822u);
+        post_rect(px,py+338,302u,2u,cyan);
+        post_rect(px,py+456,302u,2u,cyan);
+        uint32_t eth[4]={0};
+        extern void frf_smsc95xx_probe_snapshot(uint32_t out[4]);
+        frf_smsc95xx_probe_snapshot(eth);
+        post_value(px+10,py+357,"LAN9514 STAGE:",eth[0]);
+        post_value(px+10,py+380,"LAN9514 IDREV:",eth[1]);
+        post_value(px+10,py+403,"LAN9514 ERR:",eth[2]);
+        post_value(px+10,py+426,"LAN9514 SEEN:",eth[3]);
+        /* RC17 additional display is distinct from the known-good
+         * LAN9514 read-only test. Show per-hub port bitmap and class bind. */
+        uint32_t topo[11]={0};
+        extern void frf_rc17_usb_snapshot(uint32_t out[11]);
+        frf_rc17_usb_snapshot(topo);
+        post_rect(px,py+470,302u,208u,0);
+        post_rect(px,py+470,302u,2u,cyan);
+        post_rect(px,py+676,302u,2u,cyan);
+        post_text(px+10,py+478,"USB HUB / SWITCH / MSC BIND TRACE",amber);
+        post_value(px+10,py+498,"H17 E/P/C:",topo[6]);
+        post_value(px+10,py+516,"H18 E/P/C:",topo[7]);
+        post_value(px+10,py+534,"H19 E/P/C:",topo[8]);
+        post_value(px+10,py+552,"H20 E/P/C:",topo[9]);
+        post_value(px+10,py+570,"SWITCH IF:",topo[0]);
+        post_value(px+10,py+588,"SWITCH BIND:",topo[1]);
+        post_value(px+10,py+606,"MSC IF:",topo[3]);
+        post_value(px+10,py+624,"ENUM LAST ERR:",topo[4]);
+        uint32_t eps[4]={0};
+        extern void frf_pi3_dwc2_endpoint_snapshot(uint32_t out[4]);
+        frf_pi3_dwc2_endpoint_snapshot(eps);
+        /* Pair two 16-bit diagnostics per eight-hex-digit POST row. */
+        post_value(px+10,py+644,"EP USED/PEAK:",
+             ((eps[0]&0xffffu)<<16)|(eps[1]&0xffffu));
+        post_value(px+10,py+662,"EP FAIL/MAX:",
+             ((eps[2]&0xffffu)<<16)|(eps[3]&0xffffu));
+#endif
+    }
+#endif /* FRF_PI3_VERBOSE_BOOT_USB_TABLE -- central debug overlay */
 }
 #endif
 
+/* Always render the actual compiled test revision on the splash itself.
+ * This is separate from the POST diagnostics window, whose content can
+ * change during USB enumeration. Visible at native 1280x720 every boot. */
+static void frf_post_revision_badge(void)
+{
+    if (!framebuffer || fb_width<500u || fb_height<320u) return;
+    const uint32_t x=22u, y=fb_height-90u, w=444u, h=66u;
+    post_rect(x,y,w,h,0x0842u);
+    post_rect(x,y,w,3u,0x07ffu);
+    post_rect(x,y+h-3u,w,3u,0x07ffu);
+    post_rect(x,y,3u,h,0x07ffu);
+    post_rect(x+w-3u,y,3u,h,0x07ffu);
+    post_text(x+16u,y+10u,"FRF EMU68AGA / BARE METAL PI3",0xffffu);
+    post_text(x+16u,y+33u,"TEST REVISION: " FRF_PI3_RELEASE_VERSION,0xffe0u);
+}
 static void frf_post_draw(void)
 {
     if (__atomic_load_n(&post_stop,__ATOMIC_ACQUIRE)) return;
@@ -448,6 +561,7 @@ static void frf_post_draw(void)
     if (__atomic_load_n(&post_stop,__ATOMIC_ACQUIRE)) {
         __atomic_store_n(&post_lock,0u,__ATOMIC_RELEASE);return;
     }
+    frf_post_revision_badge();
 #if defined(FRF_USB_NATIVE_DWC2) && defined(FRF_USB_TINYUSB) && !defined(FRF_USB_DIAG_HOLD)
     if(fb_width>=360u && fb_height>=610u) {
         post_expanded(__atomic_load_n(&post_flags,__ATOMIC_ACQUIRE));
@@ -465,7 +579,7 @@ static void frf_post_draw(void)
     post_rect(x,y+h-2,w,2,cyan);
     post_text(x+10,y+7,"EMU68AGA  SYSTEM POST",white);
 #ifdef FRF_USB_PASSIVE_TEST
-    post_text(x+10,y+25,"RC8 / USB INPUT TEST",cyan);
+    post_text(x+10,y+25,"USB INPUT TEST",cyan);
 #else
 #ifdef FRF_USB_NATIVE_DWC2
 #ifdef FRF_USB_TINYUSB
@@ -478,7 +592,7 @@ static void frf_post_draw(void)
     post_text(x+10,y+25,"NATIVE USB V2 / CORE1",cyan);
 #endif
 #else
-    post_text(x+10,y+25,"PI3 BARE METAL / RC8",cyan);
+    post_text(x+10,y+25,"PI3 BARE METAL",cyan);
 #endif
 #endif
     post_rect(x+8,y+44,w-16,1,0x2965u);
@@ -1101,11 +1215,12 @@ void display_logo()
     {
         /* oko tri četvrtine ekrana, u cijelim pikselima: 1:1 bio je
            desetina 1080p ekrana */
-        uint32_t sw = (sz.width * 3 / 4) / LOGO_AGA_RGB_WIDTH;
-        uint32_t sh = (sz.height * 3 / 4) / LOGO_AGA_RGB_HEIGHT;
-        uint32_t sc = sw < sh ? sw : sh;
-        if (sc < 1) sc = 1;
-        uint32_t lw = LOGO_AGA_RGB_WIDTH * sc, lh = LOGO_AGA_RGB_HEIGHT * sc;
+        /* Exact source resolution for our standard 1280x720p50 output.
+         * On 1080p it remains centered, preserving the artwork's pixels.
+         * At smaller HDMI modes, leave the boot screen black with normal
+         * version/POST overlay instead of overrunning framebuffer memory. */
+        uint32_t sc=1;
+        uint32_t lw = LOGO_AGA_RGB_WIDTH, lh = LOGO_AGA_RGB_HEIGHT;
         uint32_t lx = (sz.width > lw) ? (sz.width - lw) / 2 : 0;
         uint32_t ly = (sz.height > lh) ? (sz.height - lh) / 2 : 0;
         draw_logo_rgb(lx, ly, sc);

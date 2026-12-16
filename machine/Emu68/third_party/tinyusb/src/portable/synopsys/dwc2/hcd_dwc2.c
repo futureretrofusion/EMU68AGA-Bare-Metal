@@ -111,6 +111,19 @@ typedef struct {
 } hcd_data_t;
 
 static hcd_data_t _hcd_data;
+#ifdef FRF_USB_TINYUSB
+static volatile uint32_t frf_pi3_dwc2_ep_peak,frf_pi3_dwc2_ep_fail;
+void frf_pi3_dwc2_endpoint_snapshot(uint32_t out[4]){
+  if(!out)return;
+  uint32_t used=0;
+  for(uint32_t i=0;i<CFG_TUH_DWC2_ENDPOINT_MAX;++i)
+    if(_hcd_data.edpt[i].hcchar_bm.enable)++used;
+  out[0]=used;
+  out[1]=frf_pi3_dwc2_ep_peak;
+  out[2]=frf_pi3_dwc2_ep_fail;
+  out[3]=CFG_TUH_DWC2_ENDPOINT_MAX;
+}
+#endif
 static tuh_configure_dwc2_t _tuh_cfg = {.use_hs_phy = TUH_OPT_HIGH_SPEED};
 
 //--------------------------------------------------------------------
@@ -321,9 +334,18 @@ TU_ATTR_ALWAYS_INLINE static inline uint8_t edpt_alloc(void) {
     if (edpt->hcchar_bm.enable == 0) {
       tu_memclr(edpt, sizeof(hcd_endpoint_t));
       edpt->hcchar_bm.enable = 1;
-      return i;
+#ifdef FRF_USB_TINYUSB
+      uint32_t used=0;
+      for(uint32_t k=0;k<CFG_TUH_DWC2_ENDPOINT_MAX;++k)
+        if(_hcd_data.edpt[k].hcchar_bm.enable)++used;
+      if(used>frf_pi3_dwc2_ep_peak)frf_pi3_dwc2_ep_peak=used;
+#endif
+      return (uint8_t)i;
     }
   }
+#ifdef FRF_USB_TINYUSB
+  ++frf_pi3_dwc2_ep_fail;
+#endif
   return TUSB_INDEX_INVALID_8;
 }
 

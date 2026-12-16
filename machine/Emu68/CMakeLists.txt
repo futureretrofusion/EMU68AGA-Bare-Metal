@@ -15,6 +15,7 @@ set(AGA_PISTORM "" CACHE PATH "Path to the AGA-PISTORM repository (enables the v
 option(FRF_VIRTUAL_AGA "Standalone virtual AGA Amiga: no physical PiStorm/Amiga bus" OFF)
 option(FRF_WIFI_GUEST_COMPAT "Normalize Pi 3A+ guest device tree for standard WiFiPi driver" OFF)
 option(FRF_NET_Z2_BRIDGE "Expose virtual FRF Ethernet shared-memory board (no radio connectivity)" OFF)
+option(FRF_PI3_LAN9514_PROBE "Pi3B native TinyUSB LAN9514 read-only chip identification" OFF)
 option(FRF_WIFI_SD1_ENUM "Allow runtime opt-in ARM SD1 Arasan SDIO identification (no firmware/WPA)" OFF)
 option(FRF_WIFI_HW_PROBE "Pi3A+ SDIO register audit (read only)" OFF)
 option(FRF_USB_HOST "FRF standalone Pi3 DWC2 USB host/hub/HID on CPU1" OFF)
@@ -436,6 +437,11 @@ if(FRF_USB_HOST)
                 ${FRF_TUSB}/class/midi/midi_host.c
                 ${FRF_TUSB}/portable/synopsys/dwc2/hcd_dwc2.c
                 ${FRF_TUSB}/portable/synopsys/dwc2/dwc2_common.c)
+            if(FRF_PI3_LAN9514_PROBE)
+                target_sources(Emu68.elf PRIVATE
+                    ${CMAKE_SOURCE_DIR}/src/frf_usb/tinyusb/frf_tinyusb_smsc95xx_probe.c)
+                target_compile_definitions(Emu68.elf PRIVATE FRF_PI3_LAN9514_PROBE=1)
+            endif()
             target_include_directories(Emu68.elf PRIVATE
                 ${FRF_TUSB} ${CMAKE_SOURCE_DIR}/src/frf_usb/tinyusb
                 ${CMAKE_SOURCE_DIR}/src/frf_usb/native ${CMAKE_SOURCE_DIR}/src/frf_usb)
@@ -587,4 +593,26 @@ target_compile_definitions(Emu68.elf PRIVATE
 )
 
 configure_file(include/version.h.in include/version.h @ONLY)
+
+# FRF standalone release label, separate from Emu68 core's 1.1.0 API version.
+# machine/VERSION is the sole authoritative source for Pi3 boot/UI version.
+set(FRF_PI3_VERSION_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION")
+if(EXISTS "${FRF_PI3_VERSION_FILE}")
+    file(STRINGS "${FRF_PI3_VERSION_FILE}" FRF_PI3_VERSION_TAG LIMIT_COUNT 1)
+    string(STRIP "${FRF_PI3_VERSION_TAG}" FRF_PI3_VERSION_TAG)
+    string(REGEX MATCH "^FRF-([0-9]+[.][0-9]+)-Pi3-(RC[0-9]+)-"
+           FRF_PI3_MATCH "${FRF_PI3_VERSION_TAG}")
+    if("${FRF_PI3_MATCH}" STREQUAL "")
+        message(FATAL_ERROR "Invalid FRF Pi3 release manifest: ${FRF_PI3_VERSION_TAG}")
+    endif()
+    set(FRF_PI3_VERSION_NUMBER "${CMAKE_MATCH_1}")
+    set(FRF_PI3_RC_NUMBER "${CMAKE_MATCH_2}")
+    set(FRF_PI3_VERSION_TEXT "${FRF_PI3_VERSION_NUMBER}-Pi3 ${FRF_PI3_RC_NUMBER}")
+    configure_file(include/frf_pi3_build_version.h.in
+                   include/frf_pi3_build_version.h @ONLY)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                 "${FRF_PI3_VERSION_FILE}")
+    message(STATUS "FRF Pi3 splash and POST auto-version: ${FRF_PI3_VERSION_TEXT}")
+endif()
+
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/.git/index)

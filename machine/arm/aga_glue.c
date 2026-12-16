@@ -2179,7 +2179,7 @@ static int frf_snap_last_status;
 /* Protocol registration is CPU0-owned; core3 sees only atomics. */
 static uint32_t snap_latch,snap_slot_base,snap_slot_candidate,snap_headers[FRF_SNAP_HDR_MAX];
 static unsigned snap_nheaders,snap_candidate_n,snap_session;
-static unsigned snap_slots,snap_used;
+static unsigned snap_slots,snap_used,snap_dirty;
 static unsigned snap_restored;
 static uint64_t snap_retry_at,snap_retry_until;
 static unsigned snap_retry_op;
@@ -2249,6 +2249,8 @@ unsigned frf_snap_take_request(void)
 }
 unsigned frf_snap_slot_count(void){return __atomic_load_n(&snap_slots,__ATOMIC_ACQUIRE);}
 unsigned frf_snap_slot_used(unsigned i){return i<4&&(__atomic_load_n(&snap_used,__ATOMIC_ACQUIRE)&(1u<<i));}
+unsigned frf_snap_dirty_mask(void){return __atomic_load_n(&snap_dirty,__ATOMIC_ACQUIRE)&0x0fu;}
+unsigned frf_snap_used_mask(void){return __atomic_load_n(&snap_used,__ATOMIC_ACQUIRE)&0x0fu;}
 int frf_snap_slot_status(void){return __atomic_load_n(&snap_status,__ATOMIC_ACQUIRE);}
 int frf_snap_request_slot(unsigned i)
 {
@@ -2264,6 +2266,7 @@ void frf_snap_reset_session(void)
 {
     __atomic_store_n(&snap_slots,0,__ATOMIC_RELEASE);
     __atomic_store_n(&snap_used,0,__ATOMIC_RELEASE);
+    __atomic_store_n(&snap_dirty,0,__ATOMIC_RELEASE);
     __atomic_store_n(&snap_status,0,__ATOMIC_RELEASE);
     __atomic_store_n(&frf_snap_requested,0,__ATOMIC_RELEASE);
     snap_nheaders=snap_candidate_n=0;snap_slot_base=snap_slot_candidate=0;
@@ -2319,11 +2322,30 @@ static void snap_prepare(void)
     for(unsigned i=0;i<snap_nheaders;i++)
         if(frf_snap_range_overlap(slots,(struct frf_snap_range){snap_headers[i],32}))goto fail;
     snap_slot_base=slots.addr;snap_session++;
-    for(unsigned i=0;i<snap_candidate_n;i++)
-        *(volatile uint32_t *)(uintptr_t)(snap_slot_base+i*FRF_SLOT_BYTES)=0;
+    /* Import files were decoded by FRFSnap before registration.
+       Validate the complete original image AND its header in place before
+       modifying a session field. A bogus file cannot become "used". */
+    unsigned accepted=0;
+    for(unsigned i=0;i<snap_candidate_n;i++){
+        uint8_t *p=(uint8_t *)(uintptr_t)(snap_slot_base+i*FRF_SLOT_BYTES);
+        struct frf_slot_header hdr;
+        memcpy(&hdr,p,sizeof hdr);
+        if(frf_slot_importable(&hdr,p,FRF_SLOT_BYTES)){
+            hdr.session=snap_session;
+            hdr.header_checksum=frf_slot_header_hash(&hdr);
+            memcpy(p,&hdr,sizeof hdr);
+            __asm__ volatile("dmb ish" ::: "memory");
+            accepted|=1u<<i;
+        }else{
+            *(volatile uint32_t *)p=0;
+        }
+    }
+    __atomic_store_n(&snap_used,accepted,__ATOMIC_RELEASE);
+    __atomic_store_n(&snap_dirty,0,__ATOMIC_RELEASE);
     __atomic_store_n(&snap_slots,snap_candidate_n,__ATOMIC_RELEASE);
     __atomic_store_n(&snap_status,1,__ATOMIC_RELEASE);
-    kprintf("[SNAP] registered %u slots; baseline %u chunks\n",snap_candidate_n,(unsigned)snap_baseline.n);
+    kprintf("[SNAP] registered %u slots, imported %x; baseline %u chunks\n",
+            snap_candidate_n,accepted,(unsigned)snap_baseline.n);
     return;
 fail:
     snap_baseline.n=0;__atomic_store_n(&snap_status,reason,__ATOMIC_RELEASE);
@@ -2414,6 +2436,7 @@ static int snap_save_slot(const void *ctx,size_t ctx_bytes,uint32_t pc,unsigned 
     __asm__ volatile("dmb ish" ::: "memory");
     *(volatile uint32_t *)dst=FRF_SLOT_MAGIC;
     __atomic_fetch_or(&snap_used,1u<<slot,__ATOMIC_RELEASE);
+    __atomic_fetch_or(&snap_dirty,1u<<slot,__ATOMIC_RELEASE);
     return 3;
 }
 static int snap_load_slot(void *ctx,size_t ctx_bytes,uint32_t pc,unsigned slot)

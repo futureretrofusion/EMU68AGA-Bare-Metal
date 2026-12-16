@@ -58,6 +58,23 @@ typedef struct {
   TUH_EPBUF_TYPE_DEF(msc_csw_t, csw);
 } msch_epbuf_t;
 
+/* FRF RC15: trace each USB-MSC enumeration stage before the guest starts.
+ * This is not a claim that the Amiga DOSDriver or filesystem has mounted.
+ * Stage 1=open,2=GET_MAX_LUN,3=maxlun callback,4=TUR,
+ * 5=request-sense,6=read-capacity,7=mounted,8=close.
+ * status is the latest SCSI CSW status or USB control xfer result. */
+static volatile uint32_t frf_msc_stage,frf_msc_fail,frf_msc_attempts;
+void frf_msc_probe_snapshot(uint32_t out[3])
+{
+    if (!out) return;
+    out[0]=frf_msc_stage;
+    out[1]=frf_msc_fail;
+    out[2]=frf_msc_attempts;
+}
+static void frf_msc_probe(unsigned stage,uint8_t addr,unsigned status)
+{
+    frf_msc_stage=((stage&255u)<<24)|((uint32_t)addr<<16)|(status&0xffffu);
+}
 static msch_interface_t _msch_itf[CFG_TUH_DEVICE_MAX];
 CFG_TUH_MEM_SECTION static msch_epbuf_t _msch_epbuf[CFG_TUH_DEVICE_MAX];
 
@@ -324,6 +341,7 @@ void msch_close(uint8_t dev_addr) {
   TU_VERIFY(dev_addr <= CFG_TUH_DEVICE_MAX,);
   msch_interface_t* p_msc = get_itf(dev_addr);
   TU_VERIFY(p_msc->configured,);
+  frf_msc_probe(8u, dev_addr, (unsigned)p_msc->mounted);
 
   TU_LOG_DRV("  MSCh close addr = %d\r\n", dev_addr);
 
@@ -398,6 +416,8 @@ static bool config_read_capacity_complete(uint8_t dev_addr, tuh_msc_complete_dat
 uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t *desc_itf, uint16_t max_len) {
   (void) rhport;
   TU_VERIFY(MSC_SUBCLASS_SCSI == desc_itf->bInterfaceSubClass && MSC_PROTOCOL_BOT == desc_itf->bInterfaceProtocol, 0);
+  ++frf_msc_attempts;
+  frf_msc_probe(1u,dev_addr,desc_itf->bNumEndpoints);
 
   // msc driver length is fixed
   const uint16_t drv_len =
@@ -429,6 +449,7 @@ bool msch_set_config(uint8_t daddr, uint8_t itf_num) {
   msch_interface_t* p_msc = get_itf(daddr);
   TU_ASSERT(p_msc->itf_num == itf_num);
   p_msc->configured = true;
+  frf_msc_probe(2u,daddr,itf_num);
 
   //------------- Get Max Lun -------------//
   TU_LOG_DRV("MSC Get Max Lun\r\n");
@@ -461,6 +482,7 @@ bool msch_set_config(uint8_t daddr, uint8_t itf_num) {
 static void config_get_maxlun_complete(tuh_xfer_t* xfer) {
   uint8_t const daddr = xfer->daddr;
   msch_interface_t* p_msc = get_itf(daddr);
+  frf_msc_probe(3u,daddr,(unsigned)xfer->result);
 
   // MAXLUN's response is minus 1 by specs, STALL means 1
   if (XFER_RESULT_SUCCESS == xfer->result) {
@@ -483,6 +505,7 @@ static bool config_test_unit_ready_complete(uint8_t dev_addr, tuh_msc_complete_d
   msc_csw_t const* csw = cb_data->csw;
   uint8_t* enum_buf = usbh_get_enum_buf();
 
+  frf_msc_probe(4u,dev_addr,csw->status);
   if (csw->status == 0) {
     // Unit is ready, read its capacity
     TU_LOG_DRV("SCSI Read Capacity\r\n");
@@ -503,6 +526,8 @@ static bool config_request_sense_complete(uint8_t dev_addr, tuh_msc_complete_dat
   msc_cbw_t const* cbw = cb_data->cbw;
   msc_csw_t const* csw = cb_data->csw;
 
+  frf_msc_probe(5u,dev_addr,csw->status);
+  if(csw->status!=0u) ++frf_msc_fail;
   TU_ASSERT(csw->status == 0);
   TU_ASSERT(tuh_msc_test_unit_ready(dev_addr, cbw->lun, config_test_unit_ready_complete, 0));
   return true;
@@ -511,6 +536,8 @@ static bool config_request_sense_complete(uint8_t dev_addr, tuh_msc_complete_dat
 static bool config_read_capacity_complete(uint8_t dev_addr, tuh_msc_complete_data_t const* cb_data) {
   msc_cbw_t const* cbw = cb_data->cbw;
   msc_csw_t const* csw = cb_data->csw;
+  frf_msc_probe(6u,dev_addr,csw->status);
+  if(csw->status!=0u) ++frf_msc_fail;
   TU_ASSERT(csw->status == 0);
   msch_interface_t* p_msc = get_itf(dev_addr);
   uint8_t* enum_buf = usbh_get_enum_buf();
@@ -522,6 +549,7 @@ static bool config_read_capacity_complete(uint8_t dev_addr, tuh_msc_complete_dat
 
   // Mark enumeration is complete
   p_msc->mounted = true;
+  frf_msc_probe(7u,dev_addr,0u);
   tuh_msc_mount_cb(dev_addr);
 
   // notify usbh that driver enumeration is complete

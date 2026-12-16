@@ -8,11 +8,16 @@
 #include <string.h>
 #include "tusb.h"
 #include "host/usbh_pvt.h"
+#include "frf_xpad_360_wireless.h"
 #define FRF_XPAD_MAX 4u
 
 struct frf_xpad {
     uint8_t addr,itf,ep_in,ep_out,kind;
-    uint8_t configured,in_flight,send_init,init_step;
+    uint8_t configured,in_flight,out_flight,send_init,init_step;
+    uint8_t receiver_slot,receiver_connected,receiver_led;
+    uint8_t receiver_last_valid,receiver_last_len;
+    uint8_t receiver_last[64];
+    uint32_t receiver_next_poll;
     uint16_t vid,pid,ep_size;
     uint8_t ep_xfer_type;
     uint32_t packets,errors,decode;
@@ -21,6 +26,8 @@ struct frf_xpad {
 };
 static struct frf_xpad xpads[FRF_XPAD_MAX];
 static uint32_t xpad_packets,xpad_errors;
+/* Stable wireless owner of joystick port 1. Never take mouse port 0. */
+static int receiver_owner=-1;
 /* R16 passive vendor-FF/00/FF probe. The R14 photo showed a 2404:0078
    vendor interface; this is NOT proof it belongs to the gamepad.
    Capture only its interrupt-IN bytes, with no guessed joystick mapping
@@ -61,6 +68,8 @@ static uint32_t raw4(const uint8_t *data,unsigned start,uint32_t len) {
     return v;
 }
 extern void aga_virtual_joy_set(int port,uint16_t joydat,int fire);
+extern void aga_virtual_pad_buttons(int port,uint32_t buttons);
+extern uint32_t tusb_time_millis_api(void);
 extern void kprintf(const char*,...);
 extern void frf_post_native_usb_vendor_probe(uint32_t vidpid,uint32_t iface,uint32_t kind);
 extern void frf_post_native_usb_device_event(uint32_t,uint32_t,uint32_t,uint32_t);
@@ -68,8 +77,14 @@ extern void frf_usb_packet_capture(uint8_t,uint8_t,uint8_t,const uint8_t*,uint16
 
 uint32_t frf_tinyusb_xpad_count(void) {
     uint32_t count=0;
-    for(unsigned i=0;i<FRF_XPAD_MAX;i++)
-        if(xpads[i].addr && xpads[i].kind!=3u) ++count;
+    for(unsigned i=0;i<FRF_XPAD_MAX;i++) {
+        const struct frf_xpad *p=&xpads[i];
+        if(!p->addr || p->kind==3u) continue;
+        /* Xbox 360 receiver has four USB interfaces even with no pad
+         * paired. OSD count must reflect CONNECTED controllers, not
+         * unoccupied receiver slots. */
+        if(p->kind!=4u || p->receiver_connected) ++count;
+    }
     return count;
 }
 uint32_t frf_tinyusb_xpad_packets(void) { return xpad_packets; }
@@ -78,6 +93,24 @@ uint32_t frf_tinyusb_xpad_errors(void) { return xpad_errors; }
 static struct frf_xpad *find(uint8_t addr) {
     for(unsigned i=0;i<FRF_XPAD_MAX;i++) if(xpads[i].addr==addr) return &xpads[i];
     return 0;
+}
+static struct frf_xpad *find_interface(uint8_t addr,uint8_t itf) {
+    for(unsigned i=0;i<FRF_XPAD_MAX;i++)
+        if(xpads[i].addr==addr && xpads[i].itf==itf) return &xpads[i];
+    return 0;
+}
+static struct frf_xpad *find_endpoint(uint8_t addr,uint8_t ep) {
+    for(unsigned i=0;i<FRF_XPAD_MAX;i++)
+        if(xpads[i].addr==addr &&
+           (xpads[i].ep_in==ep || (xpads[i].ep_out && xpads[i].ep_out==ep)))
+           return &xpads[i];
+    return 0;
+}
+static unsigned receiver_slots(uint8_t addr) {
+    unsigned n=0;
+    for(unsigned i=0;i<FRF_XPAD_MAX;i++)
+        if(xpads[i].addr==addr && xpads[i].kind==4u) ++n;
+    return n;
 }
 static struct frf_xpad *free_slot(void) {
     for(unsigned i=0;i<FRF_XPAD_MAX;i++) if(!xpads[i].addr) return &xpads[i];
@@ -92,6 +125,8 @@ int frf_xpad_interface_kind(uint16_t vid,uint16_t pid,
     (void)pid;
     if(cls!=0xffu) return 0;
     if(sub==0x5du && proto==0x01u) return 1; /* Xbox 360 wired XInput */
+    if(sub==0x5du && proto==0x81u) return 4; /* Xbox 360 wireless receiver */
+    /* Receiver headset interface FF/5D/82 must NOT be claimed. */
     if(sub==0x47u && proto==0xd0u && itf==0u &&
        is_gamepad_vendor(vid)) return 2; /* Xbox One GIP */
     /* 2404:0078 FF/00/FF was observed on Pi3 in R14, but the
@@ -121,23 +156,54 @@ int frf_xpad_decode_report(int kind,const uint8_t *b,uint16_t len)
 {
     if(!b) return 0;
     int dp=0,x=0,y=0,fire=0;
-    if(kind==1) {
-        if(len<14u || b[0]!=0x00u || b[1]!=0x14u) return 0;
-        dp=b[2]&0x0fu;
-        x=le_s16(b+6);
-        y=-(int)le_s16(b+8);
-        fire=((b[3]&0xf0u)!=0u) || ((b[3]&0x03u)!=0u);
+    if(kind==1 || kind==4) {
+        frf_xpad_360_buttons pad;
+        if(!frf_xpad_360_unpack(kind==4,b,len,&pad)) return 0;
+        dp=pad.dpad;x=pad.x;y=-(int)pad.y;
+        /* A is fire1, B fire2, X fire3; Y is NOT another fire1. */
+        fire=(pad.face&0x10u)!=0u;
+        aga_virtual_pad_buttons(1,(uint32_t)(fire!=0) |
+                              ((pad.face&0x20u)?2u:0u) |
+                              ((pad.face&0x40u)?4u:0u) |
+                              ((pad.face&0x80u)?8u:0u));
     } else if(kind==2) {
         if(len<18u || b[0]!=0x20u) return 0;
         dp=b[5]&0x0fu;
-        x=le_s16(b+10);
-        y=-(int)le_s16(b+12);
+        x=le_s16(b+10);y=-(int)le_s16(b+12);
         fire=((b[4]&0xf0u)!=0u) || ((b[5]&0x30u)!=0u);
     } else return 0;
     publish_joy(x,y,(dp&1)!=0,(dp&2)!=0,(dp&4)!=0,(dp&8)!=0,fire);
     return 1;
 }
-static bool driver_init(void) { memset(xpads,0,sizeof(xpads));return true; }
+/* Sticky port-1 arbitration and last-good replay on controller handoff.
+ * Never publish a secondary receiver on port 0 or steal an active owner. */
+static void receiver_choose_owner(void)
+{
+    if(receiver_owner>=0 && (unsigned)receiver_owner<FRF_XPAD_MAX &&
+       xpads[receiver_owner].addr && xpads[receiver_owner].kind==4u &&
+       xpads[receiver_owner].receiver_connected) return;
+    receiver_owner=-1;
+    for(unsigned i=0;i<FRF_XPAD_MAX;i++) {
+        if(xpads[i].addr && xpads[i].kind==4u &&
+           xpads[i].receiver_connected) {
+            receiver_owner=(int)i;
+            break;
+        }
+    }
+    aga_virtual_joy_set(1,0,0);
+    aga_virtual_pad_buttons(1,0);
+    if(receiver_owner>=0) {
+        const struct frf_xpad *p=&xpads[receiver_owner];
+        if(p->receiver_last_valid)
+            (void)frf_xpad_decode_report(4,p->receiver_last,
+                                         p->receiver_last_len);
+    }
+}
+static bool driver_init(void) {
+    memset(xpads,0,sizeof(xpads));
+    receiver_owner=-1;
+    return true;
+}
 static bool driver_deinit(void) { return true; }
 static uint16_t driver_open(uint8_t rhport,uint8_t addr,
                             const tusb_desc_interface_t *itf,uint16_t remaining)
@@ -158,7 +224,12 @@ static uint16_t driver_open(uint8_t rhport,uint8_t addr,
         ++probe_claims;
         probe_note(1u,addr,itf->bInterfaceNumber,(uint8_t)kind);
     }
-    if(!kind || find(addr)) return 0;
+    /* Receiver advertises four distinct FF/5D/81 interfaces on ONE
+     * USB address. Claim each so a queued read keeps every slot alive.
+     * Existing wired/GIP path still claims only one interface/device. */
+    if(!kind || find_interface(addr,itf->bInterfaceNumber) ||
+       (kind!=4u && find(addr))) return 0;
+    if(kind==4u && receiver_slots(addr)>=4u) return 0;
     struct frf_xpad *p=free_slot();
     if(!p) return 0;
     uint16_t consumed=itf->bLength;
@@ -201,6 +272,8 @@ static uint16_t driver_open(uint8_t rhport,uint8_t addr,
         }
         cursor+=blen;consumed+=blen;
     }
+    if(kind==4u && (find_endpoint(addr,ep_in) ||
+       (ep_out && find_endpoint(addr,ep_out)))) return 0;
     if(!epin_desc || (kind==2 && !epout_desc)) {
         if(kind==3u)
             probe_note(2u,addr,itf->bInterfaceNumber,(uint8_t)kind);
@@ -222,6 +295,7 @@ static uint16_t driver_open(uint8_t rhport,uint8_t addr,
     p->ep_out=ep_out;p->ep_size=ep_size;
     p->kind=(uint8_t)kind;p->vid=vid;p->pid=pid;
     p->ep_xfer_type=(uint8_t)ep_xfer_type;
+    if(kind==4u) p->receiver_slot=(uint8_t)receiver_slots(addr)-1u;
     if(kind==3u)
         probe_note(5u,addr,p->itf,(uint8_t)kind);
     kprintf("[FRF-XPAD] vendor pad USB %04x:%04x kind=%u dev=%u itf=%u IN=%02x OUT=%02x\n",
@@ -230,19 +304,23 @@ static uint16_t driver_open(uint8_t rhport,uint8_t addr,
 }
 static bool driver_set_config(uint8_t addr,uint8_t itf)
 {
-    struct frf_xpad *p=find(addr);
-    if(!p || p->itf!=itf) return false;
+    struct frf_xpad *p=find_interface(addr,itf);
+    if(!p) return false;
     p->configured=1;
-    p->send_init=(p->kind==2);
+    p->send_init=(p->kind==2 || p->kind==4);
+    p->receiver_next_poll=tusb_time_millis_api()+2000u;
     if(p->kind==3u) probe_note(6u,addr,itf,3u);
     usbh_driver_set_config_complete(addr,itf);
     return true;
 }
 static bool driver_xfer_cb(uint8_t addr,uint8_t ep,xfer_result_t result,uint32_t count)
 {
-    struct frf_xpad *p=find(addr);
+    struct frf_xpad *p=find_endpoint(addr,ep);
     if(!p) return false;
-    p->in_flight=0;
+    /* Independent USB endpoints: an unresponsive receiver OUT packet
+     * must never suppress already-queued gameplay IN reports. */
+    if(ep==p->ep_in) p->in_flight=0;
+    if(ep==p->ep_out) p->out_flight=0;
     if(result==XFER_RESULT_SUCCESS) {
         if(ep==p->ep_in) {
             ++p->packets;++xpad_packets;
@@ -255,6 +333,41 @@ static bool driver_xfer_cb(uint8_t addr,uint8_t ep,xfer_result_t result,uint32_t
                     ((uint32_t)count<<16) | (count?p->report[0]:0u);
                 vendor_raw_w0=raw4(p->report,0u,count);
                 vendor_raw_w1=raw4(p->report,4u,count);
+            } else if(p->kind==4u && count<=sizeof(p->report)) {
+                /* 08/80 = join, 08/00 = leave. Validate complete 00/13
+                 * gameplay frames before caching or publishing them. */
+                int active=0;
+                if(frf_xpad_360_receiver_presence(p->report,
+                     (uint16_t)count,&active)) {
+                    if(active && !p->receiver_connected && p->ep_out)
+                        p->send_init=2u;
+                    p->receiver_connected=(uint8_t)active;
+                    if(!active) {
+                        p->receiver_led=0u;
+                        p->receiver_last_valid=0u;
+                    }
+                    receiver_choose_owner();
+                } else {
+                    frf_xpad_360_buttons parsed;
+                    if(frf_xpad_360_unpack(1,p->report,(uint16_t)count,
+                                          &parsed)) {
+                        if(!p->receiver_connected && p->ep_out)
+                            p->send_init=2u;
+                        p->receiver_connected=1u;
+                        p->receiver_last_len=(uint8_t)count;
+                        memcpy(p->receiver_last,p->report,count);
+                        p->receiver_last_valid=1u;
+                        const int old_owner=receiver_owner;
+                        receiver_choose_owner();
+                        if(receiver_owner==(int)(p-xpads)) {
+                            if(old_owner!=receiver_owner &&
+                               old_owner<0) ++p->decode;
+                            else if(frf_xpad_decode_report(4,p->report,
+                                                  (uint16_t)count))
+                                ++p->decode;
+                        }
+                    }
+                }
             } else if(count<=sizeof(p->report) &&
                       frf_xpad_decode_report(p->kind,p->report,(uint16_t)count))
                 ++p->decode;
@@ -279,35 +392,82 @@ static bool driver_xfer_cb(uint8_t addr,uint8_t ep,xfer_result_t result,uint32_t
 }
 static void driver_close(uint8_t addr)
 {
-    struct frf_xpad *p=find(addr);
-    if(!p) return;
-    const uint8_t passive=p->kind==3u;
-    memset(p,0,sizeof(*p));
-    if(!passive && !frf_tinyusb_xpad_count())
+    unsigned wired_cleared=0u;
+    for(unsigned i=0;i<FRF_XPAD_MAX;i++) {
+        struct frf_xpad *p=&xpads[i];
+        if(p->addr!=addr) continue;
+        if(p->kind==1u || p->kind==2u) wired_cleared=1u;
+        memset(p,0,sizeof(*p));
+    }
+    if(receiver_owner>=0) receiver_choose_owner();
+    if(wired_cleared) {
         aga_virtual_joy_set(1,0,0);
+        aga_virtual_pad_buttons(1,0);
+    }
 }
 extern bool frf_ua_init(void),frf_ua_deinit(void);
 extern uint16_t frf_ua_open(uint8_t,uint8_t,const tusb_desc_interface_t*,uint16_t);
 extern bool frf_ua_set_config(uint8_t,uint8_t);
 extern bool frf_ua_xfer(uint8_t,uint8_t,xfer_result_t,uint32_t);
 extern void frf_ua_close(uint8_t);
+#ifdef FRF_PI3_LAN9514_PROBE
+extern bool frf_lan95_init(void),frf_lan95_deinit(void);
+extern uint16_t frf_lan95_open(uint8_t,uint8_t,const tusb_desc_interface_t*,uint16_t);
+extern bool frf_lan95_set_config(uint8_t,uint8_t);
+extern bool frf_lan95_xfer(uint8_t,uint8_t,xfer_result_t,uint32_t);
+extern void frf_lan95_close(uint8_t);
+#endif
 static const usbh_class_driver_t drivers[]={
     {"FRF-XINPUT",driver_init,driver_deinit,driver_open,
      driver_set_config,driver_xfer_cb,driver_close},
     {"UA700-Advanced-MIDI",frf_ua_init,frf_ua_deinit,frf_ua_open,
      frf_ua_set_config,frf_ua_xfer,frf_ua_close}
+#ifdef FRF_PI3_LAN9514_PROBE
+    ,{"FRF-LAN9514",frf_lan95_init,frf_lan95_deinit,frf_lan95_open,
+      frf_lan95_set_config,frf_lan95_xfer,frf_lan95_close}
+#endif
 };
 const usbh_class_driver_t* usbh_app_driver_get_cb(uint8_t *count)
 {
-    if(count) *count=2;
+    if(count) *count=(uint8_t)(sizeof drivers/sizeof drivers[0]);
     return drivers;
 }
 void frf_tinyusb_xpad_task(void)
 {
     for(unsigned i=0;i<FRF_XPAD_MAX;i++) {
         struct frf_xpad *p=&xpads[i];
-        if(!p->addr || !p->configured || p->in_flight) continue;
-        if(p->send_init && p->ep_out) {
+        if(!p->addr || !p->configured) continue;
+        /* Poll the receiver independently of the optional command/LED OUT.
+         * Both endpoint buffers are distinct and TinyUSB arbitrates USB HCD. */
+        if(!p->in_flight && !usbh_edpt_busy(p->addr,p->ep_in)) {
+            const bool queued=usbh_edpt_xfer(p->addr,p->ep_in,p->report,p->ep_size);
+            p->in_flight=queued;
+            if(p->kind==3u) {
+                if(queued){++probe_sub_ok;probe_note(7u,p->addr,p->itf,3u);}
+                else ++probe_sub_fail;
+            }
+        }
+        if(p->kind==4u && p->ep_out &&
+           (int32_t)(tusb_time_millis_api()-p->receiver_next_poll)>=0) {
+            /* As in AGA-STORM 1.125: querying each active receiver
+             * interface every 2 seconds keeps clone receiver slots
+             * connected, including secondary controller slots. */
+            if(!p->send_init) p->send_init=1u;
+            p->receiver_next_poll=tusb_time_millis_api()+2000u;
+        }
+        if(p->kind==4u && p->send_init && p->ep_out && !p->out_flight) {
+            static const uint8_t inquire[12]={0x08,0x00,0x0f,0xc0};
+            uint8_t led[12]={0x00,0x00,0x08,0x46};
+            unsigned len=12u;
+            if(p->send_init==2u) {
+                led[3]=(uint8_t)(0x46u+p->receiver_slot);
+                memcpy(p->tx,led,len);
+                p->receiver_led=1u;
+            } else memcpy(p->tx,inquire,len);
+            p->send_init=0;
+            p->out_flight=usbh_edpt_xfer(p->addr,p->ep_out,p->tx,len);
+            if(!p->out_flight) {p->send_init=1u;++p->errors;}
+        } else if(p->send_init && p->ep_out && !p->out_flight) {
             static const uint8_t power[5]={5,0x20,0,1,0};
             static const uint8_t xbox_one_s[5]={5,0x20,1,0x0f,6};
             static const uint8_t led[7]={0x0a,0x20,2,3,0,1,0x14};
@@ -318,17 +478,8 @@ void frf_tinyusb_xpad_task(void)
             const unsigned len=s==2?7u:s==3?6u:5u;
             memcpy(p->tx,src,len);
             p->send_init=0;
-            p->in_flight=usbh_edpt_xfer(p->addr,p->ep_out,p->tx,len);
-            if(!p->in_flight) {p->send_init=1; ++p->errors;}
-        } else if(!usbh_edpt_busy(p->addr,p->ep_in)) {
-            const bool queued=usbh_edpt_xfer(p->addr,p->ep_in,p->report,p->ep_size);
-            p->in_flight=queued;
-            if(p->kind==3u) {
-                if(queued) {
-                    ++probe_sub_ok;
-                    probe_note(7u,p->addr,p->itf,3u);
-                } else ++probe_sub_fail;
-            }
+            p->out_flight=usbh_edpt_xfer(p->addr,p->ep_out,p->tx,len);
+            if(!p->out_flight) {p->send_init=1; ++p->errors;}
         }
     }
 }

@@ -1,0 +1,29 @@
+{
+  "date": "2026-12-16",
+  "label": "FRF EMU68AGA Bare Metal Pi3 v1.125 RC19",
+  "kernel": "kernel8-pi3-v1125-rc19-auto-post-TEST.img",
+  "sha256": "ff21c34efeea13e00e335d9b7ce74da1fa0ba5fe9d6755876b33fe3e531b8b5e",
+  "bytes": 5533728,
+  "compiled_version": "1.125-Pi3 RC19",
+  "version_source": "machine/VERSION",
+  "auto_generated_header": "build/include/frf_pi3_build_version.h",
+  "single_source_version_and_post": true,
+  "upstream_aga_storm": "selected 1.125 changes; not full 1.125-1 parity",
+  "upstream_emu68_core_version": "1.1.0-beta.1 (unchanged)",
+  "previous_binaries_untouched": true,
+  "RC18B_compact_right_POST": true,
+  "FRF_PI3_VERBOSE_BOOT_USB_TABLE_default": 0,
+  "USB_storage_driver_changes": false,
+  "USB_joystick_driver_changes": false,
+  "physical_Pi3_hardware_validation": "PENDING",
+  "tests": {
+    "keyboard": "PASS: CapsLock latch/make-break, RCtrl=Right Amiga, LCtrl isolated, Menu+RCtrl reset, RGUI alias, disconnect, rollover",
+    "xpad": "PASS real Pi3 TinyUSB X360 driver: 4 interfaces, 4 polling IN, 4 inquiry OUT, sticky slot ownership, fallback, mouse-safe, unplug clear",
+    "descriptors": "PASS: composite HID/audio, alternate setting, config value 7, 57 truncations, 14592 byte mutations",
+    "endpoint_records": "PASS RC18 DWC2 software endpoints=64; RC16 load estimate=15 + MSC records=3 = 18; USB devices=16",
+    "LAN9514_probe": "PASS: Pi3B LAN9514 exact VID:PID match, ID_REV LE read, class complete, safe detach",
+    "build_version": "PASS: FRF Pi3 version generated consistently from machine/VERSION"
+  },
+  "tag": "v1.125-Pi3-RC19",
+  "release_branch": "release/pi3-v1.125-rc19-hub-ethernet-preview"
+}

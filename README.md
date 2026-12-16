@@ -12,6 +12,13 @@ PiStorm and AGA-PiStorm have already shown how much of an Amiga can run in softw
 
 Our role is to adapt and integrate the existing emulation for standalone use, and improve compatibility as development continues. Credit for the underlying work belongs to **Emu68, AGA-PiStorm and their contributors**, with further acknowledgements below.
 
+**Latest Pi 3 experimental pre-release:** [v1.125 RC19 — USB hub improvements,
+experimental LAN9514 identification and selected AGA-STORM 1.125 ports]
+(RELEASE_NOTES_v1.125-Pi3-RC19.md).
+External-hub keyboard and mouse operation has been physically observed
+on Pi3B. Ethernet link/data and universal external-hub gamepad support
+are NOT implemented or guaranteed. Stable status is not implied.
+
 **Latest Pi 3 RTG fix: [v1.124 RC4 — direct-RTG grid fix](RELEASE_NOTES_v1.124-Pi3-RC4-RTG-GridFix.md).** The VideoCore 1.5 VC4 filtering correction has been confirmed working on Pi 3 hardware. RC4 also updates the POST label; its freshly built kernel still requires its first hardware boot test. Driver and kernel are packaged together.
 
 **Legacy USB/HID release:** [EMU68AGA Bare Metal v0.10.40a](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/releases/tag/v0.10.40a) (23 October 2026).**

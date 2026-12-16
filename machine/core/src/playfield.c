@@ -416,6 +416,18 @@ void pf_color_write(aga_t *a, int num, uint16_t v, int hpos)
     (void)hpos;
 }
 
+/* Ported from AGA-STORM 1.125 (2026-12-10).
+ * A DIW vertical comparator changed in the middle of its matched line
+ * must update the next-line flip-flop immediately. Previously the window
+ * was black in Lollypop while the game's music kept playing.
+ * Already-latched pixels in the current line remain unchanged. */
+static void pf_vdiw_now(aga_t *a)
+{
+    playfield_t *p=&a->pf;
+    if (a->vpos == p->diw_vstop) p->vdiw_ff=0;
+    if (a->vpos == p->diw_vstart) p->vdiw_ff=1;
+}
+
 void pf_write(aga_t *a, uint32_t reg, uint16_t v, int hpos)
 {
     playfield_t *p = &a->pf;
@@ -507,14 +519,17 @@ void pf_write(aga_t *a, uint32_t reg, uint16_t v, int hpos)
         break;
     case DIWSTRT:
         p->diwstrt = v; p->diwhigh_written = 0; calcdiw(p, aga_short_line(a));
+        pf_vdiw_now(a);
         aga_record_change(a, DIWSTRT, v);
         break;
     case DIWSTOP:
         p->diwstop = v; p->diwhigh_written = 0; calcdiw(p, aga_short_line(a));
+        pf_vdiw_now(a);
         aga_record_change(a, DIWSTOP, v);
         break;
     case DIWHIGH:
         p->diwhigh = v; p->diwhigh_written = 1; calcdiw(p, aga_short_line(a));
+        pf_vdiw_now(a);
         aga_record_change(a, DIWHIGH, v);
         break;
     case DDFSTRT:
