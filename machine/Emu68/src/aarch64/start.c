@@ -2169,6 +2169,7 @@ void boot(void *dtree)
             }
         }
 
+if(frf_rom_size==2097152u){volatile unsigned char*r=(void*)0xffffff9000a9c9e0ULL;if(r[0]==0x4a&&r[1]==0xfc&&r[2]==0&&r[3]==0xa9&&r[4]==0xc9&&r[5]==0xe0&&__builtin_memcmp((void*)0xffffff9000a9c9faULL,"dwc2usb.device",15)==0){r[0]=0;r[1]=0;__asm__ volatile("dsb ish; isb" ::: "memory");kprintf("[USB-ROM-GUARD] dwc2usb masked in RAM\n");}}
         rom_mapped = 1;
 #ifdef FRF_VIRTUAL_AGA
         if (frf_boot_adf && frf_boot_adf_size) {
