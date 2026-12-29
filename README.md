@@ -67,6 +67,22 @@ Everything else about this version is in the [release notes](RELEASE_NOTES_v1.12
 | Ctrl + Amiga + Amiga, or Ctrl + Left Alt + F11 | Resets the Amiga |
 | Ctrl + Left Shift + F11 | Restarts the Pi |
 
+### Which Kickstart ROM to use
+
+**We recommend the 2 MB CaffeineOS ROM, with the CaffeineOS system it belongs to.** It is what this version is developed and
+tested with, and some features need what is in it:
+
+| | 2 MB CaffeineOS ROM | Kickstart 3.1 (A1200) |
+|---|---|---|
+| PowerPC | works | crashes at start-up in our emulator test: **put `ppc=off` in `cmdline.txt`** |
+| FAT32 drives in AmigaOS from the start | yes, the fat95 file system is in the ROM | only after loading fat95 from disk |
+| Starting AmigaOS from a folder on a FAT32 USB drive | yes | no |
+| Neptune (Amiga-side USB, optional) | in the ROM | not in the ROM |
+| Our own USB, the F12 menu, Bluetooth | yes | should work, not tested |
+
+PowerPC is on by default, so with Kickstart 3.1 the Amiga can keep resetting until `ppc=off` is set. Kickstart 3.2.x has not been
+tested. We do not supply any ROM: get CaffeineOS from its own project, and use Kickstart ROMs you own.
+
 ### Neptune
 
 Neptune is the Amiga-side USB system in the 2 MB CaffeineOS ROM. **We do not supply that ROM.** With Neptune off, our own
