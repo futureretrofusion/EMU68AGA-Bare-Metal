@@ -28,7 +28,8 @@ static uint8_t usage_to_amiga(uint8_t h)
     case 0x37: return 0x39; case 0x38: return 0x3a;
     /* CapsLock 0x39 must NOT pass through the normal press/release path. */
     case 0x49: return 0x5f; /* Insert -> Amiga Help, but not an OSD trigger */
-    case 0x45: return 0x7e; /* F12 -> private FRF OSD event, not Amiga key */
+    case 0x48: return 0x7c; /* Pause -> stops and starts the Amiga, no Amiga key */
+    case 0x45: return 0x7e; /* F12 -> the settings menu, no Amiga key */
     case 0x4c: return 0x46; /* delete */
     case 0x4f: return 0x4e; case 0x50: return 0x4f;
     case 0x51: return 0x4d; case 0x52: return 0x4c;
@@ -53,6 +54,10 @@ extern void frf_vcia_osd_hotkey(void);
 /* Guest 68k reset request is consumed by the emulator execution loop,
  * never executed by the TinyUSB worker. Weak allows host-only key tests. */
 extern void frf_vcia_guest_soft_reset_request(void) __attribute__((weak));
+/* Ctrl+Shift+F12 before Kickstart runs asks for Early Startup. 1 = taken, 0 = the Amiga already runs. */
+extern int frf_native_early_startup_request(void) __attribute__((weak));
+/* F12 alone before Kickstart runs: the menu, before it chooses a drive. 1 as above. */
+extern int frf_native_boot_menu_request(void) __attribute__((weak));
 static int contains(const uint8_t *keys, uint8_t key)
 {
     for (unsigned i=0; i<6; ++i) if (keys[i] == key) return 1;
@@ -121,8 +126,18 @@ void frf_native_keyboard_report(struct frf_native_keyboard *s,
      * independent Amiga modifier mapping outside the private OSD chord. */
     const uint8_t osd_chord=(uint8_t)(((modifiers & 0x11u)!=0u) &&
                      ((modifiers & 0x26u)!=0u) && contains(keys,0x45u));
-    if(osd_chord && !s->osd_hotkey_held) frf_vcia_osd_hotkey();
+    if(osd_chord && !s->osd_hotkey_held &&
+       !((modifiers & 0x22u) && frf_native_early_startup_request &&
+         frf_native_early_startup_request())) frf_vcia_osd_hotkey();
     s->osd_hotkey_held=osd_chord;
+    /* Ctrl (either) + F9 and nothing else held: the menu too, for keyboards
+       without F12. The Amiga gets neither the press nor the release of F9. */
+    const uint8_t f9_was=s->osd_f9_held;
+    if(!contains(keys,0x42u))s->osd_f9_held=0;
+    else if(!contains(s->keys,0x42u) && (modifiers&0x11u) && !(modifiers&0xeeu)){
+        s->osd_f9_held=1;
+        if(!frf_native_boot_menu_request || !frf_native_boot_menu_request())frf_vcia_osd_hotkey();
+    }
     /* Guest reset: real LCtrl + Left Amiga (LGUI or PC Menu)
      * + Right Amiga (RGUI or independently mapped RCtrl).
      * Legacy Ctrl+LeftAlt+F11 is retained even for keyboard-only users.
@@ -145,6 +160,7 @@ void frf_native_keyboard_report(struct frf_native_keyboard *s,
     frf_amiga_mod_delta(s->modifiers,modifiers,emit_modifier,&link);
     for (unsigned i=0; i<6; ++i) {
         uint8_t k = s->keys[i];
+        if(k==0x42 && f9_was)continue;
         if (k>=4 && !contains(keys,k) && k!=0x53 && k!=0x47 && k!=0x39) {
             if(k==0x45 && (s->modifiers & 0x11u) && (s->modifiers & 0x26u)) continue;
             if(k==0x44 && ((s->modifiers & 0x11u)!=0u) &&
@@ -160,6 +176,9 @@ void frf_native_keyboard_report(struct frf_native_keyboard *s,
                 continue;
             }
             if(k==0x45 && osd_chord)continue;
+            if(k==0x45 && (modifiers & 0x22u) && !(modifiers & 0xddu)){ output(s,emit,ctx,0x7c,0); continue; }   /* Shift+F12: pause */
+            if(k==0x45 && frf_native_boot_menu_request && frf_native_boot_menu_request())continue;
+            if(k==0x42 && s->osd_f9_held)continue;
             if(k==0x44 && ((modifiers & 0x11u)!=0u) &&
                  ((modifiers & 0x06u)!=0u))continue;
             output(s,emit,ctx,usage_to_amiga(k),0);

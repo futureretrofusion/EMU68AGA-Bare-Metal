@@ -92,7 +92,7 @@ CFG_TUH_MEM_SECTION static cdch_epbuf_t cdch_epbuf[CFG_TUH_CDC];
 //--------------------------------------------------------------------+
 
 // General driver
-static void cdch_process_set_config(tuh_xfer_t *xfer);
+TU_ATTR_UNUSED static void cdch_process_set_config(tuh_xfer_t *xfer);
 static void cdch_process_line_state_on_enum(tuh_xfer_t *xfer); // invoked after set config is processed
 static void cdch_internal_control_complete(tuh_xfer_t *xfer);
 static void cdch_set_line_coding_stage1_baudrate_complete(tuh_xfer_t *xfer);
@@ -724,7 +724,10 @@ static bool open_ep_stream_pair(cdch_interface_t *p_cdc, tusb_desc_endpoint_t co
     TU_ASSERT(tuh_edpt_open(p_cdc->daddr, desc_ep));
     const uint8_t     ep_dir = tu_edpt_dir(desc_ep->bEndpointAddress);
     tu_edpt_stream_t *stream = (ep_dir == TUSB_DIR_IN) ? &p_cdc->stream.rx : &p_cdc->stream.tx;
-    tu_edpt_stream_open(stream, p_cdc->daddr, desc_ep, tu_edpt_packet_size(desc_ep));
+    /* FRF: whole buffers, not one packet per transfer - a Greaseweazle's flux
+       does not wait for the host to queue the next 64 bytes */
+    tu_edpt_stream_open(stream, p_cdc->daddr, desc_ep,
+                        ep_dir == TUSB_DIR_IN ? CFG_TUH_CDC_RX_EPSIZE : CFG_TUH_CDC_TX_EPSIZE);
     tu_edpt_stream_clear(stream);
 
     desc_ep = (const tusb_desc_endpoint_t *)tu_desc_next(desc_ep);
@@ -993,7 +996,10 @@ static bool acm_set_line_coding(cdch_interface_t *p_cdc, tuh_xfer_cb_t complete_
   // use local ctrl buf to hold line coding since user line_coding variable does not live long enough
   uint8_t const idx = get_idx_by_ptr(p_cdc);
   uint8_t *ctrl_buf = cdch_epbuf[idx].ctrl;
-  memcpy(ctrl_buf, &p_cdc->requested_line.coding, sizeof(cdc_line_coding_t));
+  /* FRF: the rate is little-endian on the wire, whatever the CPU is */
+  cdc_line_coding_t wire = p_cdc->requested_line.coding;
+  wire.bit_rate = tu_htole32(wire.bit_rate);
+  memcpy(ctrl_buf, &wire, sizeof(cdc_line_coding_t));
 
   tuh_xfer_t xfer = {
     .daddr       = p_cdc->daddr,

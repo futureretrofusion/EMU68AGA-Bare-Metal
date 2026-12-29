@@ -1,5 +1,6 @@
 /*
     Copyright © 2019 Michal Schulz <michal.schulz@gmx.de>
+    Copyright © Emu68 contributors, see AUTHORS
     https://github.com/michalsc
 
     This Source Code Form is subject to the terms of the
@@ -11,6 +12,7 @@
 #include "M68k.h"
 #include "RegisterAllocator.h"
 #include "cache.h"
+#include "globals.h"
 
 uint32_t EMIT_CMPI(struct TranslatorContext *ctx, uint16_t opcode)
 {
@@ -31,9 +33,6 @@ uint32_t EMIT_CMPI(struct TranslatorContext *ctx, uint16_t opcode)
         BUT: temporarly disabled since they misbehaved in some cases!
     */
     uint8_t simple_test = 0; //((update_mask & 0x13) == 0);
-
-    /* Preload SR */
-    uint8_t cc = RA_ModifyCC(ctx);
 
     /* Load immediate */
     switch (opcode & 0x00c0)
@@ -158,8 +157,14 @@ uint32_t EMIT_CMPI(struct TranslatorContext *ctx, uint16_t opcode)
     EMIT_AdvancePC(ctx, 2 * (ext_count + 1));
     ctx->tc_M68kCodePtr += ext_count;
 
+    /* Flagovi ostaju u NZCV za granu koja slijedi */
+    if (M68K_LazyCC(ctx, LAZY_SUB, update_mask))
+        return 1;
+
     if (update_mask)
     {
+        uint8_t cc = RA_ModifyCC(ctx);
+
         EMIT_GetNZnCV(ctx, cc, &update_mask);
 
         if (update_mask & SR_Z)
@@ -854,6 +859,10 @@ uint32_t EMIT_ORI_TO_SR(struct TranslatorContext *ctx, uint16_t opcode)
         /* Check what has changed */
         eor_reg(changed, changed, cc, LSL, 0),
 
+        /* If trace bits changed, break JIT loop by clearing x12 register */
+        ands_immed(31, changed, 2, 32 - SRB_T0),
+        csel64(12, 12, 31, A64_CC_EQ),
+
         /* Skip switching ISP/MSP if not changed */
         tbz(changed, SRB_M, 7),
 
@@ -1294,6 +1303,10 @@ uint32_t EMIT_ANDI_TO_SR(struct TranslatorContext *ctx, uint16_t opcode)
         /* Check what has changed */
         eor_reg(changed, orig, cc, LSL, 0),
 
+        /* If trace bits changed, break JIT loop by clearing x12 register */
+        ands_immed(31, changed, 2, 32 - SRB_T0),
+        csel64(12, 12, 31, A64_CC_EQ),
+
         /* If neither S nor M changed, go further */
         ands_immed(31, changed, 2, 32 - SRB_M),
         b_cc(A64_CC_EQ, 12),
@@ -1664,6 +1677,10 @@ uint32_t EMIT_EORI_TO_SR(struct TranslatorContext *ctx, uint16_t opcode)
         mov_reg(orig, cc),
         eor_reg(cc, cc, immed, LSL, 0),
 
+        /* If trace bits changed, break JIT loop by clearing x12 register */
+        ands_immed(31, immed, 2, 32 - SRB_T0),
+        csel64(12, 12, 31, A64_CC_EQ),
+
         /* If neither S nor M changed, go further */
         ands_immed(31, immed, 2, 32 - SRB_M),
         b_cc(A64_CC_EQ, 12),
@@ -1991,6 +2008,10 @@ uint32_t EMIT_BTST(struct TranslatorContext *ctx, uint16_t opcode)
 
     EMIT_AdvancePC(ctx, 2 * (ext_count + 1));
     ctx->tc_M68kCodePtr += ext_count;
+
+    /* Flagovi ostaju u NZCV za granu koja slijedi */
+    if (M68K_LazyCC(ctx, LAZY_Z, update_mask))
+        return 1;
 
     if (update_mask)
     {
@@ -3327,8 +3348,7 @@ uint32_t EMIT_line0(struct TranslatorContext *ctx)
     {
         EMIT_FlushPC(ctx);
 
-        extern int debug_not_implemented;
-        if (debug_not_implemented)
+        if (globals.debug_not_implemented)
         {
             EMIT_InjectDebugString(ctx, "[JIT] opcode %04x at %08x not implemented\n", opcode, ctx->tc_M68kCodePtr - 1);
             EMIT(ctx,

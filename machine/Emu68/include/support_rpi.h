@@ -12,6 +12,7 @@
 
 #include <stdarg.h>
 #include "support.h"
+#include "display.h"
 
 #define PL011_0_BASE              (ARM_PERIIOBASE + 0x201000)
 #define PRIMECELLID_PL011       0x011
@@ -83,10 +84,9 @@ uint32_t get_clock_rate(uint32_t clock_id);
 uint32_t get_clock_rate_measured(uint32_t clock_id);
 int get_edid_block(uint32_t block, uint8_t *out);
 void setup_serial();
-struct Size { uint16_t width; uint16_t height; };
-struct Size get_display_size();
-void init_display(struct Size dimensions, void **framebuffer, uint32_t *pitch);
 void get_vc_memory(void **base, uint32_t *size);
 uint32_t enable_unicam_domain();
+
+int frf_notify_xhci_reset(uint32_t pci_bdf);     /* Pi 4: the VL805 gets its firmware */
 
 #endif // _SUPPORT_RPI_H

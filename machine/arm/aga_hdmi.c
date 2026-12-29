@@ -1780,6 +1780,18 @@ void aga_hdmi_snapshot_resync(void)
     blep_live=0;
     __atomic_store_n(&idle,1,__ATOMIC_RELEASE);
 }
+/* paused: the ring wants feeding all the same, or it plays its last bit over and over */
+void aga_hdmi_silence(void)
+{
+    static int16_t none[2 * 64];
+    static uint64_t last, frac;
+    uint64_t f = cntfrq(), now = cntvct();
+    if (!last || now - last > f / 20) { last = now; frac = 0; }
+    if (now - last < f / 500) return;
+    uint64_t due = (now - last) * (uint64_t)aga_audio_rate() + frac;
+    last = now; frac = due % f;
+    for (uint32_t n = (uint32_t)(due / f); n; ) { int k = n > 64 ? 64 : (int)n; aga_hdmi_feed(none, k); n -= (uint32_t)k; }
+}
 void aga_hdmi_pump(void)
 {
     static int16_t zeros[2 * 64];
@@ -2002,3 +2014,28 @@ void aga_hdmi_service(void)
     }
     unlock_regs();
 }
+
+#ifdef FRF_VIRTUAL_AGA
+/* Core 1, once a round of its USB loop: the HDMI sound upkeep, while core 2 has the PowerPC (else core 2 does it).
+   Most calls look at the clock and return. For the menu: the longest round and the longest upkeep of the last
+   two seconds, in microseconds. */
+extern int frf_ppc_on(void);
+volatile uint32_t frf_core1_round_us, frf_core1_sound_us;
+void frf_core1_service(void)
+{
+    static uint64_t prev, since;
+    static uint32_t round_max, sound_max;
+    if (!frf_ppc_on()) return;
+    const uint64_t t = cntvct(), hz = cntfrq();
+    if (prev && t - prev > round_max) round_max = (uint32_t)(t - prev);
+    prev = t;
+    aga_hdmi_service();
+    const uint32_t d = (uint32_t)(cntvct() - t);
+    if (d > sound_max) sound_max = d;
+    if (t - since >= 2 * hz) {
+        frf_core1_round_us = (uint32_t)((uint64_t)round_max * 1000000u / hz);
+        frf_core1_sound_us = (uint32_t)((uint64_t)sound_max * 1000000u / hz);
+        round_max = sound_max = 0; since = t;
+    }
+}
+#endif

@@ -53,7 +53,27 @@ int  aga_cia_write(uint64_t far, int size, uint64_t value);
 /* RGB2HDMI-SEL (aga_glue.c): $528n, i CIA-B PRA/DDRA writeovi dok je držan */
 /* OSD i monitor line (aga_hvs.c, 1.121): key kako ga je igra pročitala
    (1 = menu ga je uzeo), $5284-$5286, i SEL_OSD-ove riječi */
+int  aga_disk_drive_slot(int drive);
+int  aga_disk_slot_name(int slot, char *out, int n);
+/* an ADF on USB into a drive: 0 when it started, else why not; and what became
+   of it: 0 nothing yet, 1 inserted, 2 unsaved writes in the drive, 3 failed */
+const char *aga_file_load(int drive, int index, const char *name);
+int  aga_file_service(void);
+void aga_osd_files(void);
 int  aga_osd_key(int code, int up);
+int  aga_osd_is_open(void);
+void aga_hdmi_silence(void);                    /* core 3, paused: nothing to hear, at the usual rate */
+/* frf_boot.h: the drive to start from, and pause */
+int  frf_boot_drive_count(void);
+const char *frf_boot_drive_name(int i);
+const char *frf_boot_first(void);
+void frf_boot_set_first(const char *s);
+int  frf_boot_holding(void);
+int  frf_boot_menu_due(void);
+void frf_boot_strap(void);
+extern volatile int frf_paused;
+void frf_pause(int on);
+void frf_pause_wait(void);
 void aga_osd_shortcut(void);
 int aga_osd_keyboard_active(void);
 /* ...i s porta 1 (aga_pad.c ga samplea): pritisnut sad, OSDI_* */
@@ -69,7 +89,7 @@ void aga_osd_input(int in);
 void aga_osd_run(void);
 void aga_osd_soft_reset(void);     /* close native OSD on guest-only reset */
 void frf_vcia_guest_soft_reset_request(void); /* async, consumed by guest core */                         /* vectors.c: promjena koju je pad tražio */
-extern volatile int aga_osd_hide, aga_osd_pend;
+extern volatile int aga_osd_hide, aga_osd_pend, osd_mev_pend;
 void aga_pad_osd_poll(int joy1);                /* aga_pad.c: JOY1DAT kako je pročitan, ili -1 */
 void aga_pad_usb_select(int down);              /* aga_usb.c: USB padov Select */
 void aga_osd_command(int v);
@@ -718,6 +738,7 @@ extern int aga_exter_locked;                  /* WHDLoad has taken over: never r
 #define AGA_DIAG_TRAP(r, v, w, p) ((void)0)
 #endif
 
+const char *aga_gw_start(int write, int unit, int slot);     /* 0 when it started */
 #endif
 
 /* AGA-Storm 1.121 HDMI driver handoff */

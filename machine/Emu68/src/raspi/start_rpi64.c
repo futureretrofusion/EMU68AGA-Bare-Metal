@@ -7,6 +7,7 @@
     with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
 */
 
+#include "globals.h"
 #include <stdarg.h>
 #include <string.h>
 #include <stdint.h>
@@ -240,7 +241,7 @@ static void draw_logo_rgb(uint32_t start_x, uint32_t start_y, uint32_t scale)
     uint32_t x = 0;
     for (uint32_t i = 0; i + 1 < LOGO_AGA_RGB_LEN; i += 2) {
         uint32_t n = logo_aga_rgb[i];
-        uint16_t c = LE16(logo_aga_rgb_pal[logo_aga_rgb[i + 1]]);
+        uint16_t c = LE16(logo_aga_rgb[i + 1]);
         while (n--) {
             for (uint32_t dy = 0; dy < scale; dy++) {
                 uint16_t *p = row + dy * (pitch / 2) + x * scale;
@@ -459,7 +460,7 @@ static void post_expanded(uint32_t flags)
     post_text(x+168,y+540,"HANDOFF:",white);
     if(post_time_valid&(1u<<5))post_dec(x+240,y+540,post_times[5],6,green);
     else post_text(x+240,y+540,"WAIT",amber);
-    post_text(x+12,y+558,flags&(1u<<5)?"68K HANDOFF":"BOOT IN PROGRESS",green);
+    post_text(x+12,y+558,flags&(1u<<5)?"68K HANDOFF":"PRESS F12: START-UP MENU",green);
     if(fb_height>=682u) {
         uint32_t scsi[3]={0};
         extern void frf_msc_probe_snapshot(uint32_t out[3]);

@@ -7,13 +7,15 @@
     with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
 */
 
+#include "globals.h"
+int debug_cnt;
 #include <stdarg.h>
 #include <stdint.h>
 #include "libdeflate.h"
 #include "A64.h"
 #include "config.h"
 #include "support.h"
-#include "mmu.h"
+#include <emu68/aarch64/mmu.h>
 #include "tlsf.h"
 #include "devicetree.h"
 #include "M68k.h"
@@ -97,7 +99,7 @@ __asm__("   .section .startup           \n"
 "2:                                 \n"
 
 "       adrp    x16, mmu_user_L1    \n" /* x16 - address of user's L1 map */
-"       mov     x9, #" xstr(MMU_ISHARE|MMU_ACCESS|MMU_ATTR_UNCACHED|MMU_PAGE) "\n" /* initial setup: 1:1 uncached for first 4GB */
+"       mov     x9, #" xstr(MMU_ISHARE|MMU_ACCESS|MMU_ATTR_UNCACHED|A64_MMU_BLOCK) "\n" /* initial setup: 1:1 uncached for first 4GB */
 "       mov     x10, #0x40000000    \n"
 "       str     x9, [x16, #0]       \n"
 "       add     x9, x9, x10         \n"
@@ -113,7 +115,7 @@ __asm__("   .section .startup           \n"
 "       orr     x9, x17, #3         \n" /* valid + page table */
 "       str     x9, [x16]           \n" /* Entry 0 of the L1 kernel map points to L2 map now */
 
-"       mov     x9, #" xstr(MMU_ISHARE|MMU_ACCESS|MMU_ATTR_CACHED|MMU_PAGE) "\n" /* Prepare 1:1 cached map of the address space from 0x0 at 0xffffff9000000000 (first 320GB) */
+"       mov     x9, #" xstr(MMU_ISHARE|MMU_ACCESS|MMU_ATTR_CACHED|A64_MMU_BLOCK) "\n" /* Prepare 1:1 cached map of the address space from 0x0 at 0xffffff9000000000 (first 320GB) */
 "       mov     x18, 320            \n"
 "       add     x19, x16, #64*8     \n"
 "1:     str     x9, [x19], #8       \n"
@@ -123,7 +125,7 @@ __asm__("   .section .startup           \n"
 
 "       adrp    x16, _boot          \n" /* x16 - address of our kernel + offset */
 "       and     x16, x16, #~((1 << 21) - 1) \n" /* get the 2MB page */
-"       movk    x16, #" xstr(MMU_ISHARE|MMU_ACCESS|MMU_ATTR_CACHED|MMU_PAGE) "\n" /* set page attributes */
+"       movk    x16, #" xstr(MMU_ISHARE|MMU_ACCESS|MMU_ATTR_CACHED|A64_MMU_BLOCK) "\n" /* set page attributes */
 "       mov     x9, #" xstr(KERNEL_SYS_PAGES) "\n" /* Enable all pages used by the kernel */
 "1:     str     x16, [x17], #8      \n" /* Store pages in the L2 map */
 "       add     x16, x16, #0x200000 \n" /* Advance phys address by 2MB */
@@ -144,7 +146,7 @@ __asm__("   .section .startup           \n"
 "       isb     sy                  \n"
 
                                         /* Attr0 - write-back cacheable RAM, Attr1 - device, Attr2 - non-cacheable, Attr3 - write-through */
-"       ldr     x10, =" xstr(MMU_ATTR_ENTRIES) "\n"
+"       ldr     x10, =" xstr(A64_MMU_MAIR_EL1) "\n"
 "       msr     MAIR_EL1, x10       \n" /* Set memory attributes */
 
 "       ldr     x10, =0x1b5193519   \n" /* Upper and lower enabled, both 39bit in size, 36bit IPS */
@@ -304,28 +306,17 @@ void print_build_id()
     kprintf("\n");
 }
 
-void* m68k_jit_phys_base = NULL;
-void* ppc_jit_phys_base = NULL;
-void* m68k_jit_virt_base = NULL;
-void* ppc_jit_virt_base = NULL;
 
 void M68K_StartEmu(void *addr, void *fdt);
 void __vectors_start(void);
 extern int debug_cnt;
 int enable_cache = 0;
 int limit_2g = 0;
-int zorro_disable = 0;
-int ppc_enable = 0;
 int chip_slowdown;
 int dbf_slowdown;
-int debug_not_implemented = 0;
 int emu68_icnt = EMU68_M68K_INSN_DEPTH;
 int emu68_ccrd = EMU68_CCR_SCAN_DEPTH;
 int emu68_irng = EMU68_BRANCH_INLINE_DISTANCE;
-int dcache_mask_bits;
-int disable_scsi = 0;
-int beamcon0_pal_clear = 0;
-int beamcon0_pal_set = 0;
 
 #ifdef PISTORM_ANY_MODEL
 #include "ps_protocol.h"
@@ -392,7 +383,7 @@ __asm__(
 "       mov     x10, #0x00300000    \n" /* Enable signle and double VFP coprocessors in EL1 and EL0 */
 "       msr     CPACR_EL1, x10      \n"
                                         /* Attr0 - write-back cacheable RAM, Attr1 - device, Attr2 - non-cacheable */
-"       ldr     x10, =" xstr(MMU_ATTR_ENTRIES) "\n"
+"       ldr     x10, =" xstr(A64_MMU_MAIR_EL1) "\n"
 "       msr     MAIR_EL1, x10       \n" /* Set memory attributes */
 
 "       ldr     x10, =0x1b5193519    \n" /* Upper and lower enabled, both 39bit in size, 36bit IPS */
@@ -418,9 +409,22 @@ uint32_t aga_chip_size = 0;
 int aga_mode = 0;
 #ifdef AGA_PISTORM
 #include "aga_glue.h"
+#include "frf_machine_set.h"
 #endif
 
 void serial_writer();
+
+/* The core of the PowerPC JIT. Standalone, core 3 is the chipset: core 2, whose HDMI sound upkeep
+   then runs on core 1 (frf_core1_service, arm/aga_hdmi.c). */
+#ifdef FRF_VIRTUAL_AGA
+#define PPC_CORE 2
+/* The PowerPC has its core and its memory from power-on; globals.ppc_enable is whether AmigaOS has it now.
+   The menu switches it (frf_ppc_next) with the next Amiga reset. */
+static volatile int frf_ppc_core;
+#else
+#define PPC_CORE 3
+#define frf_ppc_core (globals.ppc_enable)
+#endif
 
 void secondary_boot(void)
 {
@@ -466,14 +470,19 @@ void secondary_boot(void)
         }
     }
 
-    if (cpu_id == 3 && ppc_enable) {
+    if (cpu_id == PPC_CORE && frf_ppc_core) {
         extern void InitPPC();
         InitPPC();
     }
 
     __atomic_clear(&boot_lock, __ATOMIC_RELEASE);
 
-#if defined(FRF_USB_HOST) && defined(FRF_VIRTUAL_AGA)
+#if defined(FRF_PI4_XHCI_HID) && defined(FRF_VIRTUAL_AGA)
+    if (cpu_id == 1) {
+        extern void frf_pi4_xhci_hid_main(void);
+        frf_pi4_xhci_hid_main();                /* the Pi 4's USB (src/frf_xhci) */
+    }
+#elif defined(FRF_USB_HOST) && defined(FRF_VIRTUAL_AGA)
 #ifdef FRF_USB_NATIVE_DWC2
     /* Native USB core must not miss its one-time startup because AGA memory
        was published after CPU1 passed this point. The worker itself waits
@@ -504,7 +513,7 @@ void secondary_boot(void)
 #endif
 #endif
 
-    if (cpu_id == 3 && ppc_enable) {
+    if (cpu_id == PPC_CORE && frf_ppc_core) {
         extern void StartupPPC();
         StartupPPC();
     }
@@ -522,6 +531,10 @@ void secondary_boot(void)
     }
 #else
     (void)async_log;
+    if (cpu_id == 1 && aga_chip_base && frf_ppc_core) {       /* no USB: the sound still needs its upkeep */
+        extern void frf_core1_service(void);
+        for (;;) { frf_core1_service(); __asm__ volatile("yield"); }
+    }
     if (cpu_id == 2 && aga_chip_base) {
         /* FRF v0.10.15 STANDALONE FIREWALL:
            CPU2 services only Raspberry-Pi-side presentation.  Do NOT call
@@ -622,8 +635,11 @@ void parse_cmdline(const char *cmdline)
 {
     const char *tok;
 
-    debug_not_implemented = !!find_token(cmdline, "debug_not_implemented");
-    ppc_enable = !!find_token(cmdline, "ppc_enable");
+    globals.debug_not_implemented = !!find_token(cmdline, "debug_not_implemented");
+#ifdef FRF_VIRTUAL_AGA
+    { extern volatile int frf_usb_next; if (find_token(cmdline, "usb.neptune")) frf_usb_next = 1; }
+#endif
+    globals.ppc_enable = !!find_token(cmdline, "ppc_enable");
     enable_cache = !!find_token(cmdline, "enable_cache");
     limit_2g = !!find_token(cmdline, "limit_2g");
 
@@ -635,13 +651,10 @@ void parse_cmdline(const char *cmdline)
     else if (force_ps32) force_pistorm_model(PISTORM_MODEL_32);
 #endif
 
-    extern int disasm;
-    extern int debug;
-    extern int DisableFPU;
 
-    DisableFPU = !!find_token(cmdline, "nofpu");
-    debug = !!find_token(cmdline, "debug");
-    disasm = !!find_token(cmdline, "disassemble");
+    globals.fpu_disable = !!find_token(cmdline, "nofpu");
+    globals.debug = !!find_token(cmdline, "debug");
+    globals.disasm = !!find_token(cmdline, "disassemble");
 
     if ((tok = find_token(cmdline, "ICNT=")))
     {
@@ -742,7 +755,30 @@ void parse_cmdline(const char *cmdline)
 
     fast_page0 = !!find_token(cmdline, "fast_page_zero");
 
-    zorro_disable = !!find_token(cmdline, "z3_disable");
+    globals.zorro_disable = !!find_token(cmdline, "z3_disable");
+
+    /* CPU mode at power-on, the menu changes it: aga.interpreter=1 (when the
+       68k's cache is off, or tracing) or 2 (always); aga.cpuips=1400000 */
+    {
+        extern volatile uint8_t frf_cpu_interpreter;
+        extern volatile uint32_t frf_cpu_speed_ips;
+        const char *o = find_token(cmdline, "aga.interpreter=");
+        if (o && o[16] >= '0' && o[16] <= '2') frf_cpu_interpreter = (uint8_t)(o[16] - '0');
+        if ((o = find_token(cmdline, "aga.cpuips="))) {
+            uint32_t v = 0;
+            for (o += 11; *o >= '0' && *o <= '9'; o++) v = v * 10u + (uint32_t)(*o - '0');
+            if (v >= 100000u) frf_cpu_speed_ips = v;
+        }
+    }
+    /* The Amiga to start with, the menu changes it: frf.chipset=ecs|ocs,
+       frf.video=ntsc|ntsc50, frf.chip=512|1024 */
+    {
+        const char *o = find_token(cmdline, "frf.chipset=");
+        if (o) frf_machine_next.chipset = o[12] == 'e' ? 1 : o[12] == 'o' ? 2 : 0;
+        if ((o = find_token(cmdline, "frf.video=")) && o[10] == 'n') frf_machine_next.video = o[14] == '5' ? 2 : 1;
+        { extern volatile int frf_pacing_allowed; if (find_token(cmdline, "no_bus_pacing")) frf_pacing_allowed = 0; }
+        if ((o = find_token(cmdline, "frf.chip="))) frf_machine_next.chip = o[9] == '5' ? 0 : o[9] == '1' ? 1 : 2;
+    }
 
     chip_slowdown = find_token(cmdline, "chip_slowdown") || find_token(cmdline, "SC");
 
@@ -947,8 +983,18 @@ void parse_cmdline(const char *cmdline)
        Emu68 ROM board (devicetree.resource + brcm-sdhc.device) is visible
        to the standalone Amiga. Physical PiStorm bus startup remains
        independently disabled by FRF_VIRTUAL_AGA. */
-    zorro_disable = 0;
-    ppc_enable = 0;
+    globals.zorro_disable = 0;
+#ifdef FRF_PPC_TRIAL
+    {
+        extern volatile int frf_ppc_next;
+        frf_ppc_core = 1;
+        frf_ppc_next = !find_token(cmdline, "ppc=off");
+        { extern void frf_settings_early(int off); frf_settings_early(!!find_token(cmdline, "frf.settings=off")); }
+        globals.ppc_enable = frf_ppc_next;
+    }
+#else
+    globals.ppc_enable = 0;
+#endif
     fast_page0 = 0;
     kprintf("[BOOT] FRF virtual AGA v0.10.15 COHERENT-MMU: machine mode, 2048 KB chip, MMU, no physical bus\n");
 #endif
@@ -1030,7 +1076,53 @@ void parse_cmdline(const char *cmdline)
 #endif
 }
 
+#include "frf_kick.h"
 extern void frf_boot_stage(unsigned stage);
+/* AmigaOS drivers find the controller through the device tree: without the node none of them starts. */
+static struct { of_node_t *parent, *node; } usb_hidden[2];
+static int usb_nhidden;
+/* frf_usb_owner.c: the ROM's USB stack takes over, and has to find the controller. The Amiga's copy of the tree is made
+ * anew at every start (boards/emu68rom.c). */
+void frf_show_usb(void)
+{
+    while (usb_nhidden) {
+        usb_nhidden--;
+        usb_hidden[usb_nhidden].node->on_next = usb_hidden[usb_nhidden].parent->on_children;
+        usb_hidden[usb_nhidden].parent->on_children = usb_hidden[usb_nhidden].node;
+    }
+}
+static int frf_hide_usb(of_node_t *parent)
+{
+    int hidden = 0;
+    if (!parent) return 0;
+    for (of_node_t **link = &parent->on_children; *link; ) {
+        of_property_t *c = dt_find_property(*link, "compatible");
+        int usb = 0;
+        for (uint32_t i = 0; c && c->op_value && i + 11 <= c->op_length; i++)
+            if (__builtin_memcmp((const char *)c->op_value + i, "bcm2708-usb", 11) == 0 ||
+                __builtin_memcmp((const char *)c->op_value + i, "bcm2835-usb", 11) == 0) usb = 1;
+        if (usb && usb_nhidden < 2) {
+            usb_hidden[usb_nhidden].parent = parent; usb_hidden[usb_nhidden++].node = *link;
+            *link = (*link)->on_next; hidden++;
+            continue;
+        }
+        hidden += frf_hide_usb(*link);
+        link = &(*link)->on_next;
+    }
+    return hidden;
+}
+
+#if defined(FRF_BOOT_POST) && defined(FRF_PI4_XHCI_HID) && defined(FRF_VIRTUAL_AGA)
+uint64_t frf_boot_ticks[9];
+static inline void frf_boot_mark(unsigned i)
+{
+    uint64_t t;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t));
+    __atomic_store_n(&frf_boot_ticks[i],t,__ATOMIC_RELEASE);
+}
+#else
+#define frf_boot_mark(i) ((void)0)
+#endif
 void boot(void *dtree)
 {
     uintptr_t kernel_top_virt = ((uintptr_t)boot + (KERNEL_SYS_PAGES << 21)) & ~((1 << 21)-1);
@@ -1044,8 +1136,8 @@ void boot(void *dtree)
     boot_lock = 0;
 
     /* Get CTR_EL0 */
-    __asm__ volatile("mrs %0, CTR_EL0":"=r"(dcache_mask_bits));
-    dcache_mask_bits = 2 + ((dcache_mask_bits >> 16) & 15);
+    __asm__ volatile("mrs %0, CTR_EL0":"=r"(globals.dcache_mask_bits));
+    globals.dcache_mask_bits = 2 + ((globals.dcache_mask_bits >> 16) & 15);
 
     /* Enable caches and cache maintenance instructions from EL0 */
     __asm__ volatile("mrs %0, SCTLR_EL1":"=r"(tmp));
@@ -1068,6 +1160,7 @@ void boot(void *dtree)
 
     /* Parse device tree */
     dt_parse((void*)dtree);
+    if (frf_hide_usb(dt_find_node("/"))) kprintf("[BOOT] USB controller belongs to the kernel, hidden from AmigaOS\n");
 
     e = dt_find_node("/chosen");
     if (e)
@@ -1105,7 +1198,7 @@ void boot(void *dtree)
     uint32_t dcache_range_ops = 1;
     dt_add_property(e, "dcache-range-ops", &dcache_range_ops, sizeof(dcache_range_ops));
 
-    if (ppc_enable) {
+    if (frf_ppc_core) {
         if (!dt_find_property(e, "ppc-enable"))
         {
             dt_add_property(e, "ppc-enable", NULL, 0);
@@ -1120,7 +1213,11 @@ void boot(void *dtree)
 
     if ((p = dt_find_property(e, "ppc-jit-size")) == NULL)
     {
+#ifdef FRF_VIRTUAL_AGA
+        uint32_t size = 32;             /* MB; a Pi 3 has 1 GB in all */
+#else
         uint32_t size = KERNEL_JIT_PAGES * 2;
+#endif
         dt_add_property(e, "ppc-jit-size", &size, 4);
     }
 
@@ -1544,7 +1641,9 @@ void boot(void *dtree)
 
     kprintf("[BOOT] Kernel args (%p)\n", dtree);
 
+#ifdef EMU68_ENABLE_DISASM
     disasm_init();
+#endif
 
     e = dt_find_node("/memory");
 
@@ -1727,42 +1826,42 @@ void boot(void *dtree)
         uint32_t m68k_jit_size = dt_get_property_value_u32(dt_find_node("/emu68"), "m68k-jit-size", 0, FALSE) << 20;
         uint32_t ppc_jit_size = dt_get_property_value_u32(dt_find_node("/emu68"), "ppc-jit-size", 0, FALSE) << 20;
 
-        m68k_jit_virt_base = (void*)0xffffffe000000000ULL;
-        mmu_map((uintptr_t)m68k_jit_phys_base, (uintptr_t)m68k_jit_virt_base, m68k_jit_size, MMU_ACCESS | MMU_ISHARE | MMU_ATTR_CACHED, 0);
-        mmu_map((uintptr_t)m68k_jit_phys_base, (uintptr_t)m68k_jit_virt_base | 0x0000001000000000ULL, m68k_jit_size, MMU_ACCESS | MMU_ISHARE | MMU_ALLOW_EL0 | MMU_READ_ONLY | MMU_ATTR_CACHED, 0);
+        globals.m68k_jit_virt_base = (void*)0xffffffe000000000ULL;
+        mmu_map((uintptr_t)globals.m68k_jit_phys_base, (uintptr_t)globals.m68k_jit_virt_base, m68k_jit_size, MMU_ACCESS | MMU_ISHARE | MMU_ATTR_CACHED, 0);
+        mmu_map((uintptr_t)globals.m68k_jit_phys_base, (uintptr_t)globals.m68k_jit_virt_base | 0x0000001000000000ULL, m68k_jit_size, MMU_ACCESS | MMU_ISHARE | MMU_ALLOW_EL0 | MMU_READ_ONLY | MMU_ATTR_CACHED, 0);
 
-        jit_tlsf = tlsf_init_with_memory((void*)m68k_jit_virt_base, m68k_jit_size);
+        jit_tlsf = tlsf_init_with_memory((void*)globals.m68k_jit_virt_base, m68k_jit_size);
 
         /* If PPC was enabled, create proper MMU map here */
         if (dt_find_property(dt_find_node("/emu68"), "ppc-enable"))
         {
-            ppc_jit_virt_base = (void*)0xffffffe200000000ULL;
-            mmu_map((uintptr_t)ppc_jit_phys_base, (uintptr_t)ppc_jit_virt_base, ppc_jit_size, MMU_ACCESS | MMU_ISHARE | MMU_ATTR_CACHED, 0);
-            mmu_map((uintptr_t)ppc_jit_phys_base, (uintptr_t)ppc_jit_virt_base | 0x0000001000000000ULL, ppc_jit_size, MMU_ACCESS | MMU_ISHARE | MMU_ALLOW_EL0 | MMU_READ_ONLY | MMU_ATTR_CACHED, 0);
+            globals.ppc_jit_virt_base = (void*)0xffffffe200000000ULL;
+            mmu_map((uintptr_t)globals.ppc_jit_phys_base, (uintptr_t)globals.ppc_jit_virt_base, ppc_jit_size, MMU_ACCESS | MMU_ISHARE | MMU_ATTR_CACHED, 0);
+            mmu_map((uintptr_t)globals.ppc_jit_phys_base, (uintptr_t)globals.ppc_jit_virt_base | 0x0000001000000000ULL, ppc_jit_size, MMU_ACCESS | MMU_ISHARE | MMU_ALLOW_EL0 | MMU_READ_ONLY | MMU_ATTR_CACHED, 0);
         }
 
         /* If user requests scsi.device to be disabled, do it now */
         if (dt_find_property(dt_find_node("/emu68"), "disable-scsi"))
         {
-            disable_scsi = 1;
+            globals.scsi_disable = 1;
         }
 
         /* Check if PAL/NTSC overrides are set */
         of_node_t *emu = dt_find_node("/emu68");
         if (dt_find_property(emu, "beamcon0-pal-clear")) {
-            beamcon0_pal_clear = 1;
+            globals.beamcon0_pal_clear = 1;
         }
         else if (dt_find_property(emu, "beamcon0-pal-set")) {
-            beamcon0_pal_set = 1;
+            globals.beamcon0_pal_set = 1;
         }
 
         kprintf("[BOOT] Local memory pools:\n");
         kprintf("[BOOT]    SYS:        %p - %p (size: %5d KiB)\n", &__bootstrap_end, kernel_top_virt - 1, pool_size / 1024);
-        kprintf("[BOOT]    JIT (m68k): %p - %p (size: %5d KiB)\n", m68k_jit_virt_base,
-                    m68k_jit_virt_base + m68k_jit_size - 1, m68k_jit_size / 1024);
-        if (ppc_jit_virt_base) {
-            kprintf("[BOOT]    JIT (ppc):  %p - %p (size: %5d KiB)\n", ppc_jit_virt_base,
-                    ppc_jit_virt_base + ppc_jit_size - 1, ppc_jit_size / 1024);
+        kprintf("[BOOT]    JIT (m68k): %p - %p (size: %5d KiB)\n", globals.m68k_jit_virt_base,
+                    globals.m68k_jit_virt_base + m68k_jit_size - 1, m68k_jit_size / 1024);
+        if (globals.ppc_jit_virt_base) {
+            kprintf("[BOOT]    JIT (ppc):  %p - %p (size: %5d KiB)\n", globals.ppc_jit_virt_base,
+                    globals.ppc_jit_virt_base + ppc_jit_size - 1, ppc_jit_size / 1024);
         }
 
         kprintf("[BOOT] Moving kernel from %p to %p\n", (void*)kernel_old_loc, (void*)kernel_new_loc);
@@ -2101,75 +2200,7 @@ void boot(void *dtree)
         }
 #endif
 
-        kprintf("[BOOT] Loading ROM from %p, size %d\n", initramfs_loc, frf_rom_size);
-        mmu_map(0xf80000, 0xf80000, 524288, MMU_ACCESS | MMU_ISHARE | MMU_ALLOW_EL0 | MMU_READ_ONLY | MMU_ATTR_CACHED, 0);
-            
-        if (frf_rom_size == 262144)
-        {
-            /* Make a shadow of 0xf80000 at 0xe00000 */
-            mmu_map(0xe00000, 0xe00000, 524288, MMU_ACCESS | MMU_ISHARE | MMU_ALLOW_EL0 | MMU_READ_ONLY | MMU_ATTR_CACHED, 0);
-            DuffCopy((void*)0xffffff9000f80000, initramfs_loc, 262144 / 4);
-            DuffCopy((void*)0xffffff9000fc0000, initramfs_loc, 262144 / 4);
-            DuffCopy((void*)0xffffff9000e00000, (void*)0xffffff9000f80000, 524288 / 4);
-        }
-        else if (frf_rom_size == 524288)
-        {
-            /* Make a shadow of 0xf80000 at 0xe00000 */
-            mmu_map(0xe00000, 0xe00000, 524288, MMU_ACCESS | MMU_ISHARE | MMU_ALLOW_EL0 | MMU_READ_ONLY | MMU_ATTR_CACHED, 0);
-            DuffCopy((void*)0xffffff9000e00000, initramfs_loc, 524288 / 4);
-            DuffCopy((void*)0xffffff9000f80000, initramfs_loc, 524288 / 4);
-        }
-        else if (frf_rom_size == 1048576)
-        {
-            mmu_map(0xe00000, 0xe00000, 524288, MMU_ACCESS | MMU_ISHARE | MMU_ALLOW_EL0 | MMU_READ_ONLY | MMU_ATTR_CACHED, 0);
-            mmu_map(0xf00000, 0xf00000, 524288, MMU_ACCESS | MMU_ISHARE | MMU_ALLOW_EL0 | MMU_READ_ONLY | MMU_ATTR_CACHED, 0);
-            DuffCopy((void*)0xffffff9000e00000, initramfs_loc, 524288 / 4);
-            DuffCopy((void*)0xffffff9000f00000, initramfs_loc, 524288 / 4);
-            DuffCopy((void*)0xffffff9000f80000, (void*)((uintptr_t)initramfs_loc + 524288), 524288 / 4);
-        }
-        else if (frf_rom_size == 2097152) {
-            mmu_map(0xa80000, 0xa80000, 524288, MMU_ACCESS | MMU_ISHARE | MMU_ALLOW_EL0 | MMU_READ_ONLY | MMU_ATTR_CACHED, 0);
-            mmu_map(0xb00000, 0xb00000, 524288, MMU_ACCESS | MMU_ISHARE | MMU_ALLOW_EL0 | MMU_READ_ONLY | MMU_ATTR_CACHED, 0);
-            mmu_map(0xe00000, 0xe00000, 524288, MMU_ACCESS | MMU_ISHARE | MMU_ALLOW_EL0 | MMU_READ_ONLY | MMU_ATTR_CACHED, 0);
-            DuffCopy((void*)0xffffff9000e00000, initramfs_loc, 524288 / 4);
-            DuffCopy((void*)0xffffff9000a80000, (void*)((uintptr_t)initramfs_loc + 524288), 524288 / 4);
-            DuffCopy((void*)0xffffff9000b00000, (void*)((uintptr_t)initramfs_loc + 2*524288), 524288 / 4);
-            DuffCopy((void*)0xffffff9000f80000, (void*)((uintptr_t)initramfs_loc + 3*524288), 524288 / 4);
-        }
-
-        /* Check if ROM is byte-swapped */
-        {
-            uint8_t *rom_start = (uint8_t *)0xffffff9000f80000;
-            if (rom_start[2] == 0xf9 && rom_start[3] == 0x4e) {
-                kprintf("[BOOT] Byte-swapped ROM detected. Fixing...\n");
-                for (int i=0; i < 524288; i+=2) {
-                    uint8_t tmp = rom_start[i];
-                    rom_start[i] = rom_start[i + 1];
-                    rom_start[i+1] = tmp;
-                }
-                if (frf_rom_size == 0x100000 || frf_rom_size == 0x200000) {
-                    rom_start = (uint8_t *)0xffffff9000e00000;
-
-                    for (int i=0; i < 524288; i+=2) {
-                        uint8_t tmp = rom_start[i];
-                        rom_start[i] = rom_start[i + 1];
-                        rom_start[i+1] = tmp;
-                    }
-
-                    if (frf_rom_size == 0x200000) {
-                        rom_start = (uint8_t *)0xffffff9000a80000;
-
-                        for (int i=0; i < 2*524288; i+=2) {
-                            uint8_t tmp = rom_start[i];
-                            rom_start[i] = rom_start[i + 1];
-                            rom_start[i+1] = tmp;
-                        }   
-                    }
-                }
-            }
-        }
-
-if(frf_rom_size==2097152u){volatile unsigned char*r=(void*)0xffffff9000a9c9e0ULL;if(r[0]==0x4a&&r[1]==0xfc&&r[2]==0&&r[3]==0xa9&&r[4]==0xc9&&r[5]==0xe0&&__builtin_memcmp((void*)0xffffff9000a9c9faULL,"dwc2usb.device",15)==0){r[0]=0;r[1]=0;__asm__ volatile("dsb ish; isb" ::: "memory");kprintf("[USB-ROM-GUARD] dwc2usb masked in RAM\n");}}
+        frf_kick_boot((const uint8_t *)initramfs_loc, (uint32_t)frf_rom_size);
         rom_mapped = 1;
 #ifdef FRF_VIRTUAL_AGA
         if (frf_boot_adf && frf_boot_adf_size) {
@@ -2352,6 +2383,55 @@ if(frf_rom_size==2097152u){volatile unsigned char*r=(void*)0xffffff9000a9c9e0ULL
         extern void frf_boot_stage(unsigned stage);
         frf_boot_stage(5);
         kprintf("[BOOT] FRF USB-SYNC: entering M68K_StartEmu now\n");
+    }
+#endif
+#if defined(FRF_PI4_XHCI_HID) && defined(FRF_VIRTUAL_AGA)
+    /* R76: release CPU1 only after Pi4 MMU, GPU and ROM startup have all
+     * completed; no USB enumeration waits on CPU0. The fast R75 68k launch
+     * is preserved and no PCIe requests run during early firmware setup. */
+    {
+        extern volatile uint8_t frf_usb_host_start_allowed;
+        frf_boot_mark(5);
+        __atomic_store_n(&frf_usb_host_start_allowed,1u,__ATOMIC_RELEASE);
+        __asm__ volatile("dmb ish; sev" ::: "memory");
+        kprintf("[R76] Pi4 USB worker released on CPU1; Amiga boot is non-blocking\n");
+    }
+#endif
+    /* R158B: restore R157E readiness gate for comparable timing
+     * and populated POST. Record each milestone without serial logging. */
+#if defined(FRF_BOOT_POST) && defined(FRF_PI4_XHCI_HID) && defined(FRF_VIRTUAL_AGA)
+    {
+        extern volatile uint8_t frf_usb_boot_ready;
+        extern void frf_boot_post_devices(void);
+        extern void frf_boot_post_finish(void);
+        uint64_t hz, begin, now, hold;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(begin));
+        if (hz && hz < 2000000000ull) {
+            do {
+                __asm__ volatile("yield");
+                __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+            } while (!__atomic_load_n(&frf_usb_boot_ready, __ATOMIC_ACQUIRE)
+                     && (now - begin) < hz * 14u);
+            frf_boot_mark(7);
+            frf_boot_post_devices();
+            __asm__ volatile("mrs %0, cntvct_el0" : "=r"(hold));
+            do {
+                __asm__ volatile("yield");
+                __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+            } while ((now - hold) < hz * 2u);
+        }
+        frf_boot_mark(8);
+        { extern void frf_usb_guest_start(void); frf_usb_guest_start(); }   /* F12 and Ctrl+Shift+F12 up to here */
+        frf_boot_post_finish();
+    }
+#endif
+#ifdef FRF_VIRTUAL_AGA
+    frf_machine_boot();
+    {   /* "usb.neptune" in cmdline.txt; with F12 held the menu comes first, and it needs our keyboard */
+        extern int frf_native_boot_menu_asked(void);
+        extern void frf_usb_owner_apply(void);
+        if (!frf_native_boot_menu_asked()) frf_usb_owner_apply();
     }
 #endif
     M68K_StartEmu(0, NULL);
@@ -2598,10 +2678,6 @@ void M68K_StartEmu(void *addr, void *fdt)
     bzero(&__m68k, sizeof(__m68k));
     //bzero((void *)4, 1020);
 
-    extern uint32_t EPOCH;
-
-    EPOCH = 0;
-    
     __m68k_state = &__m68k;
 
     //*(uint32_t*)4 = 0;

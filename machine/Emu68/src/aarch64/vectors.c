@@ -7,6 +7,7 @@
     with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
 */
 
+#include "globals.h"
 #include <stdint.h>
 #include "frf_osd_hotkey_latch.h"
 #include "frf_vc4_storm125_focus_notice.h"
@@ -24,6 +25,57 @@ void aga_hdmi_fx_value(int v);
 void aga_hdmi_fx_param(int k);
 void aga_hdmi_voice_param(int k);
 
+#include "frf_kick.h"
+#include "frf_usb_owner.h"
+extern volatile int frf_usb_listen, frf_listen_held;
+extern volatile uint32_t frf_listen_ms, frf_listen_keys, frf_lend_count[4];
+static uint32_t frf_ms(void)                     /* as tusb_time_millis_api() */
+{
+    uint64_t t, f; __asm__ volatile("mrs %0, CNTVCT_EL0; mrs %1, CNTFRQ_EL0" : "=r"(t), "=r"(f));
+    return (uint32_t)(t / (f / 1000u));
+}
+/* amiga/usbkeys: the keys and the mouse of the ROM's USB stack, before AmigaOS gets to see them */
+static void frf_usbkeys(uint32_t v)
+{
+    extern void aga_osd_shortcut(void);
+    extern int aga_osd_keyboard_active(void), aga_osd_key(int, int), aga_osd_mouse(int, int, unsigned);
+    static unsigned qual, buttons;
+    static int dx;
+    const unsigned x = v & 0xffu;
+    switch (v >> 8) {
+    case 0x61: qual = x; break;
+    case 0x62: buttons = x; break;
+    case 0x63: dx = (int8_t)x; break;
+    case 0x64: frf_kick_taken(aga_osd_mouse(dx, (int8_t)x, buttons)); break;
+    case 0x60: {
+        /* A key let go while AmigaOS stood still went unheard by its driver, which repeats it from then on: such a key does
+         * not get through until it is let go or another one comes. */
+        static unsigned held = 0xffu, ghost = 0xffu; static uint32_t backs, back_ms;
+        const int again = x == held;
+        if (frf_lend_count[1] != backs) { backs = frf_lend_count[1]; ghost = held; back_ms = frf_ms(); }
+        if (x & 0x80u) { if ((x & 0x7fu) == held) held = 0xffu; }
+        else if (x < 0x60u || x > 0x67u) held = x;
+        if (x == ghost) { frf_kick_taken(1); break; }
+        ghost = 0xffu;
+        /* CPU1 heard this key before AmigaOS did (frf_usb_lend.c) and has done what is to be done: here only what the
+         * Amiga must not get. Releases it always gets. */
+        if (frf_usb_listen && frf_listen_keys && (frf_listen_held || frf_ms() - frf_listen_ms < 400u)) {
+            extern int aga_osd_was_open(void), aga_disk_slot_available(int);
+            frf_kick_taken(!(x & 0x80u) && (x < 0x60u || x > 0x67u) &&
+                (aga_osd_was_open() || x == 0x6f || (x == 0x5f && !(qual & 0x3bu)) || (x == 0x58 && (qual & 8u)) ||
+                 (x >= 0x50u && x <= 0x53u && (qual & 9u) == 9u && aga_disk_slot_available((int)(x - 0x50u)))));
+            break;
+        }
+        /* F12: 6F from hid.usbclass, but Help from the ROM's bootkeyboard.usbclass - with Shift it stays Help. Ctrl F9 */
+        if (x == 0x6f || (x == 0x5f && !(qual & 0x3bu)) || (x == 0x58 && (qual & 8u))) {
+            /* nor does one that was on its way when it all stopped */
+            if (!again && !(backs && frf_ms() - back_ms < 2000u)) aga_osd_shortcut();
+            frf_kick_taken(1);
+        }
+        else frf_kick_taken(aga_osd_keyboard_active() && aga_osd_key((int)(x & 0x7fu), (int)(x >> 7)));
+        break; }
+    }
+}
 static frf_vc4_focus_notice frf_vc4_focus_observed;
 static int frf_virtual_aga_picture_write(uint64_t far, int size, uint64_t raw)
 {
@@ -35,15 +87,12 @@ static int frf_virtual_aga_picture_write(uint64_t far, int size, uint64_t raw)
      * detection; no RTG steal during WHDLoad blank or reset. */
     if(frf_vc4_focus_accept(&frf_vc4_focus_observed,(uint16_t)v))
         return 1;
+    if(v==FRF_STRAP_WORD){ frf_boot_strap(); return 1; }
+    if(frf_usb_now && v>=0x6000u && v<=0x64ffu){ frf_usbkeys(v); return 1; }
 #ifdef FRF_SNAP_DEV_CAPTURE
-    /* Diagnostic only; explicit request, no guest-memory restore. */
-    if(v==0x5CFDu){frf_snap_query=1;return 1;}
-    if(v==0x5CFCu){frf_snap_query=2;return 1;} /* dirty 1..4 */
-    if(v==0x5CFBu){frf_snap_query=3;return 1;} /* used 1..4 */
-    if(v==0x5CFEu){frf_snap_request_capture();return 1;}
-    if((v&0xFFE2u)==0x5C80u || (v&0xFFF2u)==0x5CA0u){
-        frf_snap_protocol_word(v);return 1;
-    }
+    /* FRFSnap's words: its registration is not needed any more */
+    if(v==0x5CFDu||v==0x5CFCu||v==0x5CFBu){frf_snap_query=1;return 1;}
+    if(v==0x5CFEu||(v&0xFFE2u)==0x5C80u||(v&0xFFF2u)==0x5CA0u)return 1;
 #endif
     if ((v & 0xFFC2u) == 0x58C0u) { aga_video_cut_data((int)((v & 1u) | ((v >> 1) & 0x1eu))); return 1; }
     if ((v & 0xFFF2u) == 0x5870u) { aga_video_cut_store((int)((v & 1u) | ((v >> 1) & 6u))); return 1; }
@@ -98,10 +147,10 @@ static inline void aga_vrestore(struct aga_vsave *s)
 #include "mmu.h"
 #include "tlsf.h"
 #include "M68k.h"
+extern struct M68KState *__m68k_state;
 #ifdef AGA_PISTORM
 extern int aga_mode;
 #endif
-extern uint32_t EPOCH;
 #include "cache.h"
 #include "intc.h"
 
@@ -432,10 +481,6 @@ enum
 };
 
 int block_c0;
-extern int zorro_disable;
-extern int disable_scsi;
-extern int beamcon0_pal_clear;
-extern int beamcon0_pal_set;
 
 #ifdef FRF_VIRTUAL_AGA
 extern uintptr_t aga_chip_base;
@@ -486,9 +531,12 @@ void frf_vcia_disk_index_request(void)
 static volatile uint32_t frf_guest_reset_requests;
 void frf_vcia_guest_soft_reset_request(void)
 {
+    extern void emu68_raise_snap(void);
     __atomic_add_fetch(&frf_guest_reset_requests,1u,__ATOMIC_RELEASE);
-    __asm__ volatile("sev" ::: "memory");
+    frf_pause(0);
+    emu68_raise_snap();         /* the main loop looks when INT64 says so */
 }
+int frf_vcia_guest_soft_reset_pending(void) { return __atomic_load_n(&frf_guest_reset_requests,__ATOMIC_ACQUIRE)!=0u; }
 int frf_vcia_guest_soft_reset_take(void)
 {
     return __atomic_exchange_n(&frf_guest_reset_requests,0u,
@@ -611,8 +659,8 @@ static void frf_vcia_overlay_recalc_locked(void)
                 MMU_READ_ONLY | MMU_ATTR_CACHED, 0);
         cache_invalidate_all(ICACHE);
         LRU_InvalidateAll();
-        EPOCH++;
-        kprintf("[JIT:SYS] FRF OVL -> ROM + JIT epoch %u\n", EPOCH);
+        __m68k_state->JIT_EPOCH = JIT_EPOCH_NEXT_UNITS(__m68k_state->JIT_EPOCH);
+        kprintf("[JIT:SYS] FRF OVL -> ROM + JIT epoch %u\n", JIT_EPOCH_UNITS(__m68k_state->JIT_EPOCH));
     } else if (aga_chip_base && aga_chip_size) {
         /* FRF v0.10.15 COHERENT-MMU:
            FRF_VIRTUAL_AGA selects aga_use_mmu=1 on the Pi3.  The previous
@@ -632,11 +680,11 @@ static void frf_vcia_overlay_recalc_locked(void)
            survive even though the RAM is now directly mapped. */
         cache_invalidate_all(ICACHE);
         LRU_InvalidateAll();
-        EPOCH++;
+        __m68k_state->JIT_EPOCH = JIT_EPOCH_NEXT_UNITS(__m68k_state->JIT_EPOCH);
         __asm__ volatile("dsb ish; isb" ::: "memory");
 
         kprintf("[JIT:SYS] FRF OVL -> COHERENT CHIP MMU + JIT epoch %u (%u KB)\n",
-                EPOCH, aga_chip_size >> 10);
+                JIT_EPOCH_UNITS(__m68k_state->JIT_EPOCH), aga_chip_size >> 10);
     }
     __asm__ volatile("dsb ish; isb" ::: "memory");
 }
@@ -806,7 +854,9 @@ static void frf_vcia_tod_step_locked(struct frf_vcia *c, int is_a, uint64_t n)
     }
 }
 
-void frf_vcia_service(void)
+/* the USB keys and what the menu does with them; all there is while paused */
+extern volatile int frf_off;
+void frf_vcia_input_service(void)
 {
     /* Drain at most 16 USB raw codes per pump on the guest CPU.
      * Do not hold CIA lock across AGA video functions. */
@@ -821,16 +871,37 @@ void frf_vcia_service(void)
         unsigned raw=pending[i], code=raw&0x7fu;
         __atomic_add_fetch(&frf_osd_input_drained,1u,__ATOMIC_RELAXED);
         __atomic_store_n(&frf_osd_last_drained,raw,__ATOMIC_RELAXED);
+        if(code==0x7cu){                          /* Pause: no Amiga key */
+            if(!(raw&0x80u) && !frf_off)frf_pause(!frf_paused);
+            continue;
+        }
         /* PC F12 is private to FRF OSD: no Amiga raw key assigned.
          * Right Ctrl is kept out of Left-Ctrl shortcut tracking, then
          * translated to normal Amiga Ctrl for the guest. */
         if(code==0x7du){
-            frf_vcia_keyboard_now((uint8_t)((raw&0x80u)|0x63u));
+            if(!frf_usb_listen)frf_vcia_keyboard_now((uint8_t)((raw&0x80u)|0x63u));
             continue;
         }
         if(aga_osd_keyboard_active() && aga_osd_key((int)code,(int)(raw>>7)))
             continue;
-        if(code==0x7eu)continue;
+        /* Left Ctrl+Left Shift+F1..F4: disk image from swap slot 1..4 into DF0. With no image in that slot the key is the Amiga's. */
+        {
+            extern int aga_disk_slot_available(int slot),aga_disk_slot_insert(int drive,int slot);
+            static uint8_t ctrl,shift,taken;
+            const unsigned slot=code-0x50u;
+            if(code==0x63u)ctrl=!(raw&0x80u);
+            if(code==0x60u)shift=!(raw&0x80u);
+            if(slot<4u && (raw&0x80u) && (taken&(1u<<slot))){ taken&=(uint8_t)~(1u<<slot); continue; }
+            if(slot<4u && !(raw&0x80u) && ctrl && shift && aga_disk_slot_available((int)slot)){
+                const int rc=aga_disk_slot_insert(0,(int)slot);
+                if(rc==-2)kprintf("[AGA] Ctrl+Shift+F%u: DF0 has unsaved writes, not swapped\n",slot+1u);
+                taken|=(uint8_t)(1u<<slot);
+                continue;
+            }
+        }
+        if(code==0x7eu)continue;                  /* F12: never an Amiga key */
+        if(frf_usb_listen)continue;               /* it has the key from its own driver */
+        if((frf_paused || frf_off) && !(raw&0x80u))continue;   /* nobody there to take it */
         frf_vcia_keyboard_now((uint8_t)raw);
     }
     /* RC9: HID press is never discarded during the short HVS handoff when
@@ -847,9 +918,75 @@ void frf_vcia_service(void)
     } else if(osd_event<0) {
         kprintf("[FRF OSD] F12 expired while RTG owns HDMI (%u)\n",requested);
     }
-    if(__atomic_load_n(&aga_osd_pend,__ATOMIC_ACQUIRE))aga_osd_run();
-    uint64_t now = frf_cntvct(), freq = frf_cntfrq();
+    { extern volatile int frf_lend_show; extern void aga_osd_usb_notice(int);
+      const int n=frf_lend_show; if(n){ frf_lend_show=0; aga_osd_usb_notice(n==1); } }
+    if(__atomic_load_n(&aga_osd_pend,__ATOMIC_ACQUIRE) || __atomic_load_n(&osd_mev_pend,__ATOMIC_ACQUIRE))aga_osd_run();
+    { extern void aga_osd_files(void); aga_osd_files(); }
+}
+/* When the next timer interrupt comes, in counter ticks: the chipset loop
+   compares every step (2.3 us). Written with the CIA lock held. */
+volatile uint64_t frf_vcia_due;
+
+static uint64_t frf_vcia_next_locked(const struct frf_vcia *c)
+{
+    uint64_t n = ~0ull;
+    const int b_counts_a = (c->crb & 0x41u) == 0x41u;
+    if ((c->cra & 0x21u) == 0x01u && ((c->imask & 1u) || (b_counts_a && (c->imask & 2u))))
+        n = (uint64_t)c->ta + 1u;
+    if ((c->crb & 0x61u) == 0x01u && (c->imask & 2u) && (uint64_t)c->tb + 1u < n)
+        n = (uint64_t)c->tb + 1u;
+    return n;
+}
+static void frf_vcia_schedule_locked(void)
+{
+    const uint64_t freq = frf_cntfrq();
+    uint64_t a = frf_vcia_next_locked(&frf_ciaa), b = frf_vcia_next_locked(&frf_ciab);
+    if (b < a) a = b;
+    if (a > 0x10000u) a = 0x10000u;             /* nothing due: look again in 92 ms */
+    a = a * freq;
+    a = a > frf_vcia_e_frac ? a - frf_vcia_e_frac : 1u;
+    frf_vcia_due = frf_vcia_last_tick + (a + FRF_CIA_ECLOCK_HZ - 1u) / FRF_CIA_ECLOCK_HZ;
+}
+/* Bring timers and clocks up to now. Any core: the time is read with the lock held. */
+static void frf_vcia_advance_locked(void)
+{
+    const uint64_t now = frf_cntvct(), freq = frf_cntfrq();
+    if (!frf_vcia_last_tick || (int64_t)(now - frf_vcia_last_tick) <= 0) return;
+    uint64_t dt = now - frf_vcia_last_tick;
+    frf_vcia_last_tick = now;
+
+    uint64_t q = frf_vcia_e_frac + dt * (uint64_t)FRF_CIA_ECLOCK_HZ;
+    uint64_t eticks = q / freq;
+    frf_vcia_e_frac = q % freq;
+    if (eticks) {
+        frf_vcia_update_chip_locked(&frf_ciaa, 1, eticks);
+        frf_vcia_update_chip_locked(&frf_ciab, 0, eticks);
+    }
+
+    if (frf_ciaa.tod_running) {
+        q = frf_vcia_a_tod_frac + dt * (uint64_t)FRF_CIAA_TOD_HZ;
+        uint64_t n = q / freq; frf_vcia_a_tod_frac = q % freq;
+        if (n) frf_vcia_tod_step_locked(&frf_ciaa, 1, n);
+    }
+    if (frf_ciab.tod_running) {
+        q = frf_vcia_b_tod_frac + dt * (uint64_t)FRF_CIAB_TOD_HZ;
+        uint64_t n = q / freq; frf_vcia_b_tod_frac = q % freq;
+        if (n) frf_vcia_tod_step_locked(&frf_ciab, 0, n);
+    }
+}
+void frf_vcia_timers(void)
+{
     frf_vcia_lock();
+    frf_vcia_advance_locked();
+    frf_vcia_schedule_locked();
+    frf_vcia_unlock();
+}
+
+void frf_vcia_service(void)
+{
+    frf_vcia_input_service();
+    frf_vcia_lock();
+    uint64_t now = frf_cntvct();
 
     /* A disk INDEX signal is CIA-B FLAG, ICR bit 4. Do not call back
      * into virtual CIA while holding AGA's chipset lock. */
@@ -872,27 +1009,8 @@ void frf_vcia_service(void)
         frf_vcia_unlock();
         return;
     }
-    uint64_t dt = now - frf_vcia_last_tick;
-    frf_vcia_last_tick = now;
-
-    uint64_t q = frf_vcia_e_frac + dt * (uint64_t)FRF_CIA_ECLOCK_HZ;
-    uint64_t eticks = q / freq;
-    frf_vcia_e_frac = q % freq;
-    if (eticks) {
-        frf_vcia_update_chip_locked(&frf_ciaa, 1, eticks);
-        frf_vcia_update_chip_locked(&frf_ciab, 0, eticks);
-    }
-
-    if (frf_ciaa.tod_running) {
-        q = frf_vcia_a_tod_frac + dt * (uint64_t)FRF_CIAA_TOD_HZ;
-        uint64_t n = q / freq; frf_vcia_a_tod_frac = q % freq;
-        if (n) frf_vcia_tod_step_locked(&frf_ciaa, 1, n);
-    }
-    if (frf_ciab.tod_running) {
-        q = frf_vcia_b_tod_frac + dt * (uint64_t)FRF_CIAB_TOD_HZ;
-        uint64_t n = q / freq; frf_vcia_b_tod_frac = q % freq;
-        if (n) frf_vcia_tod_step_locked(&frf_ciab, 0, n);
-    }
+    frf_vcia_advance_locked();
+    frf_vcia_schedule_locked();
     frf_vcia_keyboard_service_locked();
     frf_vcia_unlock();
 }
@@ -1125,8 +1243,11 @@ static int frf_vcia_write(uint64_t far, int size, uint64_t value)
     if (size == 1) v = (uint8_t)value;
     else if (size == 2) v = which ? (uint8_t)(value >> 8) : (uint8_t)value;
     else return 1;
+    { extern void frf_pace_cia(int); frf_pace_cia(1); }
     frf_vcia_lock();
+    frf_vcia_advance_locked();
     frf_vcia_write_one_locked(which ? 0 : 1, reg, v);
+    frf_vcia_schedule_locked();
     frf_vcia_unlock();
     return 1;
 }
@@ -1135,7 +1256,9 @@ static int frf_vcia_read(uint64_t far, int size, uint64_t *value)
 {
     int which; unsigned reg; uint8_t v;
     if (!frf_vcia_decode(far, &which, &reg)) return 0;
+    { extern void frf_pace_cia(int); frf_pace_cia(0); }
     frf_vcia_lock();
+    frf_vcia_advance_locked();
     v = frf_vcia_read_one_locked(which ? 0 : 1, reg);
     frf_vcia_unlock();
     if (size == 1) *value = v;
@@ -1143,6 +1266,25 @@ static int frf_vcia_read(uint64_t far, int size, uint64_t *value)
                                        : (0xff00u | v);
     else *value = 0xffffffffffffffffULL;
     return 1;
+}
+#endif
+
+#ifdef FRF_VIRTUAL_AGA
+/* The CIAs hold their interrupt lines until the ICR is read, and Paula takes a line that is still low again at once.
+   An INTREQ bit cleared while its CIA waits comes back; without this the interrupt is lost, and with it a timer
+   somebody waits for (AmigaOS clears PORTS after the server of another device has answered: the PowerPC's). */
+static void frf_vcia_relatch(uint16_t cleared)
+{
+    if ((cleared & FRF_INTF_PORTS) && (__atomic_load_n(&frf_ciaa.icr, __ATOMIC_ACQUIRE) & 0x80u)) {
+        frf_vcia_lock();
+        if (frf_vcia_irq_active(&frf_ciaa)) aga_virtual_cia_irq(FRF_INTF_PORTS, 1);
+        frf_vcia_unlock();
+    }
+    if ((cleared & FRF_INTF_EXTER) && (__atomic_load_n(&frf_ciab.icr, __ATOMIC_ACQUIRE) & 0x80u)) {
+        frf_vcia_lock();
+        if (frf_vcia_irq_active(&frf_ciab)) aga_virtual_cia_irq(FRF_INTF_EXTER, 1);
+        frf_vcia_unlock();
+    }
 }
 #endif
 
@@ -1162,7 +1304,7 @@ int SYSWriteValToAddr(uint64_t value, uint64_t value2, int size, uint64_t far)
         kprintf("Write in high memory with far %p, size %d, value %08x\n", far, size, value);
         return 0;
     }
-    if (disable_scsi) {
+    if (globals.scsi_disable) {
         if (far >= 0x00da0000 && far <= 0x00da7fff) {
             return 1;
         }
@@ -1176,8 +1318,7 @@ int SYSWriteValToAddr(uint64_t value, uint64_t value2, int size, uint64_t far)
             INT_shadow.INTENA &= ~(value & 0x7fff);
         }
         if (INT_shadow.ARMPending) {
-            struct M68KState *ctx;
-            __asm__ volatile("mov %0, "CTX_POINTER_ASM"\n":"=r"(ctx));
+            struct M68KState *ctx = (struct M68KState *)__m68k_state;      /* the PowerPC's core comes here, too */
             ctx->INTF.ARM = (INT_shadow.INTENA & 0x6000) == 0x6000 ? 0x01 : 0;
         }
     }
@@ -1190,8 +1331,7 @@ int SYSWriteValToAddr(uint64_t value, uint64_t value2, int size, uint64_t far)
             INT_shadow.INTREQ &= ~(value & 0x3fff);
         }
         if ((value & 0xa000) == 0x2000) {
-            struct M68KState *ctx;
-            __asm__ volatile("mov %0, "CTX_POINTER_ASM"\n":"=r"(ctx));
+            struct M68KState *ctx = (struct M68KState *)__m68k_state;      /* the PowerPC's core comes here, too */
             ctx->INTF.ARM = 0;
             INT_shadow.ARMPending = 0;
         }
@@ -1367,8 +1507,18 @@ int SYSWriteValToAddr(uint64_t value, uint64_t value2, int size, uint64_t far)
         if (size == 1) aga_diag_cia_value((uint32_t)far, 1, (uint8_t)value);
     }
     if (aga_enabled) {
-        if (far >= 0xDFF000 && far < 0xE00000)
-            return aga_trap_write(far, size, value, value2);
+        if (far >= 0xDFF000 && far < 0xE00000) {
+            int r = aga_trap_write(far, size, value, value2);
+#ifdef FRF_VIRTUAL_AGA
+            if (far <= INTREQ + 1 && far + size > INTREQ && size <= 8) {
+                /* the word that went to INTREQ; a byte is on both halves of the bus */
+                uint16_t w = size == 1 ? (uint16_t)((value & 0xff) * 0x0101u)
+                                       : (uint16_t)(value >> (8 * (far + size - 2 - INTREQ)));
+                if (!(w & 0x8000u) && (w & 0x2008u)) frf_vcia_relatch(w);
+            }
+#endif
+            return r;
+        }
         if (far >= 0xC00000 && far < 0xD80000) {
 #ifdef FRF_VIRTUAL_AGA
 #endif
@@ -1435,7 +1585,7 @@ int SYSWriteValToAddr(uint64_t value, uint64_t value2, int size, uint64_t far)
         }
     }
 
-    if (!zorro_disable && far >= 0xe80000 && far <= 0xe8ffff && board[board_idx])
+    if (!globals.zorro_disable && far >= 0xe80000 && far <= 0xe8ffff && board[board_idx])
     {
         if (board[board_idx]->is_z3)
         {
@@ -1521,16 +1671,17 @@ int SYSReadValFromAddr(uint64_t *value, uint64_t *value2, int size, uint64_t far
     if (aga_chip_read(far, size, value, value2)) return 1;   /* no-MMU: chip RAM from chip_va (sandbox, or $5C0N test) */
     {   AGA_TRAP_GUARD();               /* from here on the 68k's v19-v26 are safe (top of file) */
 #ifdef FRF_VIRTUAL_AGA
-    if (frf_vcia_read(far, size, value)) return 1;
+    if (frf_vcia_read(far, size, value)) {
+#ifdef FRF_SNAP_DEV_CAPTURE
+        if ((far & 0xf00u) == 0xd00u) frf_snap_os_sample();
+#endif
+        return 1;
+    }
     if (far == 0xDFF1F2 && size == 2) {
 #ifdef FRF_SNAP_DEV_CAPTURE
         if(frf_snap_query){
-            unsigned query=frf_snap_query;
             frf_snap_query=0;
-            int st=frf_snap_slot_status();
-            *value=query==2?frf_snap_dirty_mask():
-                   query==3?frf_snap_used_mask():
-                   frf_snap_status_word(st,frf_snap_slot_count());
+            *value=frf_snap_status_word(frf_snap_slot_status(),frf_snap_slot_count());
             return 1;
         }
 #endif
@@ -1564,6 +1715,11 @@ int SYSReadValFromAddr(uint64_t *value, uint64_t *value2, int size, uint64_t far
             if (aga_dskb_pending && ((far & ~1) == INTREQR || (far & ~1) == 0xDFF01A))
                 aga_disk_bridge_poll();
             int r = aga_trap_read(far, size, value, value2);
+#ifdef FRF_VIRTUAL_AGA
+            /* The PowerPC asks for the 68k: PORTS, until powerpc.library's server takes it (MOVEC JITCTRL2 bit 30) */
+            if (__m68k_state && __m68k_state->INTF.PPC && size <= 8 && far <= INTREQR + 1 && far + size > INTREQR + 1)
+                *value |= 0x08ULL << (8 * (far + size - 1 - (INTREQR + 1)));
+#endif
             if ((far & ~1) == INTREQR) {
                 /* CIA interrupts stay REAL in the sandbox: the real Paula
                    raises IPL 2/6 and the 68k takes the exception down the
@@ -1610,7 +1766,7 @@ int SYSReadValFromAddr(uint64_t *value, uint64_t *value2, int size, uint64_t far
         return 0;
     }
 
-    if (disable_scsi) {
+    if (globals.scsi_disable) {
         if (far >= 0x00da0000 && far <= 0x00da7fff) {
             if (value) { *value = 0xffffffff; }
             if (value2) { *value2 = 0xffffffff; }
@@ -1656,7 +1812,7 @@ int SYSReadValFromAddr(uint64_t *value, uint64_t *value2, int size, uint64_t far
         return 1;
     }
 
-    if (!zorro_disable && far >= 0xe80000 && far <= 0xe8ffff && size == 1)
+    if (!globals.zorro_disable && far >= 0xe80000 && far <= 0xe8ffff && size == 1)
     {
         while(board[board_idx] && !board[board_idx]->enabled) {
             board_idx++;
@@ -1795,10 +1951,10 @@ int SYSReadValFromAddr(uint64_t *value, uint64_t *value2, int size, uint64_t far
 
     if (far == VPOSR && size == 2)
     {
-        if (beamcon0_pal_set) {
+        if (globals.beamcon0_pal_set) {
             *value &= 0xef00;
         }
-        else if (beamcon0_pal_clear) {
+        else if (globals.beamcon0_pal_clear) {
             *value |= 0x1000;
         }
     } 
@@ -2061,7 +2217,7 @@ int SYSValidateUnit(uint32_t vector, uint64_t *ctx, uint64_t elr, uint64_t spsr,
     uintptr_t unit_far = corrected_far & ~0x0000001000000000;   // Clear the executable region bit
 
     /* Adjust far of the M68KTranslationUnit */
-    unit_far = unit_far - __builtin_offsetof(struct M68KTranslationUnit, mt_ARMCode);
+    unit_far = unit_far - __builtin_offsetof(struct M68KTranslationUnit, mt_HostCode);
 
     unit = (void*)unit_far;
 
@@ -2072,7 +2228,7 @@ int SYSValidateUnit(uint32_t vector, uint64_t *ctx, uint64_t elr, uint64_t spsr,
 
     if (unit)
     {
-        unit->mt_ARMEntryPoint = (void*)corrected_far;
+        unit->mt_HostEntryPoint = (void*)corrected_far;
         elr = corrected_far;
         __asm__ volatile("msr ELR_EL1, %0"::"r"(elr));
         return 1;
@@ -2084,7 +2240,7 @@ int SYSValidateUnit(uint32_t vector, uint64_t *ctx, uint64_t elr, uint64_t spsr,
         if (unit)
         {
             // Put simple return function to elr
-            __asm__ volatile("msr ELR_EL1, %0"::"r"(unit->mt_ARMEntryPoint));
+            __asm__ volatile("msr ELR_EL1, %0"::"r"(unit->mt_HostEntryPoint));
 
             // Avoid short loop path by invalidating the "last m68k PC" counter. That should trigger full search and translation
             __asm__ volatile("mov "CTX_LAST_PC_ASM", %w0"::"r"(0xffffffff));
@@ -2099,70 +2255,38 @@ uint32_t get_fpn_as_single(int fpn) {
     uint32_t ret = 0;
 
     switch (fpn) {
-        case 0:
-            __asm__ volatile("mov %w0, v0.s[0]":"=r"(ret));
-            break;
-
-        case 1:
-            __asm__ volatile("mov %w0, v1.s[0]":"=r"(ret));
-            break;
-
-        case 2:
-            __asm__ volatile("mov %w0, v2.s[0]":"=r"(ret));
-            break;
-
-        case 3:
-            __asm__ volatile("mov %w0, v3.s[0]":"=r"(ret));
-            break;
-
-        case 4:
-            __asm__ volatile("mov %w0, v4.s[0]":"=r"(ret));
-            break;
-
-        case 5:
-            __asm__ volatile("mov %w0, v5.s[0]":"=r"(ret));
-            break;
-
-        case 6:
-            __asm__ volatile("mov %w0, v6.s[0]":"=r"(ret));
-            break;
-
-        case 7:
-            __asm__ volatile("mov %w0, v7.s[0]":"=r"(ret));
-            break;
-
-        case 8:
-            __asm__ volatile("mov %w0, v8.s[0]":"=r"(ret));
-            break;
-
-        case 9:
-            __asm__ volatile("mov %w0, v9.s[0]":"=r"(ret));
-            break;
-
-        case 10:
-            __asm__ volatile("mov %w0, v10.s[0]":"=r"(ret));
-            break;
-
-        case 11:
-            __asm__ volatile("mov %w0, v11.s[0]":"=r"(ret));
-            break;
-
-        case 12:
-            __asm__ volatile("mov %w0, v12.s[0]":"=r"(ret));
-            break;
-
-        case 13:
-            __asm__ volatile("mov %w0, v13.s[0]":"=r"(ret));
-            break;
-
-        case 14:
-            __asm__ volatile("mov %w0, v14.s[0]":"=r"(ret));
-            break;
-
-        case 15:
-            __asm__ volatile("mov %w0, v15.s[0]":"=r"(ret));
-            break;
-
+        case 0:  __asm__ volatile("mov %w0,  v0.s[0]":"=r"(ret));   break;
+        case 1:  __asm__ volatile("mov %w0,  v1.s[0]":"=r"(ret));   break;
+        case 2:  __asm__ volatile("mov %w0,  v2.s[0]":"=r"(ret));   break;
+        case 3:  __asm__ volatile("mov %w0,  v3.s[0]":"=r"(ret));   break;
+        case 4:  __asm__ volatile("mov %w0,  v4.s[0]":"=r"(ret));   break;
+        case 5:  __asm__ volatile("mov %w0,  v5.s[0]":"=r"(ret));   break;
+        case 6:  __asm__ volatile("mov %w0,  v6.s[0]":"=r"(ret));   break;
+        case 7:  __asm__ volatile("mov %w0,  v7.s[0]":"=r"(ret));   break;
+        case 8:  __asm__ volatile("mov %w0,  v8.s[0]":"=r"(ret));   break;
+        case 9:  __asm__ volatile("mov %w0,  v9.s[0]":"=r"(ret));   break;
+        case 10: __asm__ volatile("mov %w0, v10.s[0]":"=r"(ret));   break;
+        case 11: __asm__ volatile("mov %w0, v11.s[0]":"=r"(ret));   break;
+        case 12: __asm__ volatile("mov %w0, v12.s[0]":"=r"(ret));   break;
+        case 13: __asm__ volatile("mov %w0, v13.s[0]":"=r"(ret));   break;
+        case 14: __asm__ volatile("mov %w0, v14.s[0]":"=r"(ret));   break;
+        case 15: __asm__ volatile("mov %w0, v15.s[0]":"=r"(ret));   break;
+        case 16: __asm__ volatile("mov %w0, v16.s[0]":"=r"(ret));   break;
+        case 17: __asm__ volatile("mov %w0, v17.s[0]":"=r"(ret));   break;
+        case 18: __asm__ volatile("mov %w0, v18.s[0]":"=r"(ret));   break;
+        case 19: __asm__ volatile("mov %w0, v19.s[0]":"=r"(ret));   break;
+        case 20: __asm__ volatile("mov %w0, v20.s[0]":"=r"(ret));   break;
+        case 21: __asm__ volatile("mov %w0, v21.s[0]":"=r"(ret));   break;
+        case 22: __asm__ volatile("mov %w0, v22.s[0]":"=r"(ret));   break;
+        case 23: __asm__ volatile("mov %w0, v23.s[0]":"=r"(ret));   break;
+        case 24: __asm__ volatile("mov %w0, v24.s[0]":"=r"(ret));   break;
+        case 25: __asm__ volatile("mov %w0, v25.s[0]":"=r"(ret));   break;
+        case 26: __asm__ volatile("mov %w0, v26.s[0]":"=r"(ret));   break;
+        case 27: __asm__ volatile("mov %w0, v27.s[0]":"=r"(ret));   break;
+        case 28: __asm__ volatile("mov %w0, v28.s[0]":"=r"(ret));   break;
+        case 29: __asm__ volatile("mov %w0, v29.s[0]":"=r"(ret));   break;
+        case 30: __asm__ volatile("mov %w0, v30.s[0]":"=r"(ret));   break;
+        case 31: __asm__ volatile("mov %w0, v31.s[0]":"=r"(ret));   break;
         default:
             break;
     }
@@ -2174,69 +2298,38 @@ uint64_t get_fpn_as_double(int fpn) {
     uint64_t ret = 0;
 
     switch (fpn) {
-        case 0:
-            __asm__ volatile("mov %0, v0.d[0]":"=r"(ret));
-            break;
-
-        case 1:
-            __asm__ volatile("mov %0, v1.d[0]":"=r"(ret));
-            break;
-
-        case 2:
-            __asm__ volatile("mov %0, v2.d[0]":"=r"(ret));
-            break;
-
-        case 3:
-            __asm__ volatile("mov %0, v3.d[0]":"=r"(ret));
-            break;
-
-        case 4:
-            __asm__ volatile("mov %0, v4.d[0]":"=r"(ret));
-            break;
-
-        case 5:
-            __asm__ volatile("mov %0, v5.d[0]":"=r"(ret));
-            break;
-
-        case 6:
-            __asm__ volatile("mov %0, v6.d[0]":"=r"(ret));
-            break;
-
-        case 7:
-            __asm__ volatile("mov %0, v7.d[0]":"=r"(ret));
-            break;
-
-        case 8:
-            __asm__ volatile("mov %0, v8.d[0]":"=r"(ret));
-            break;
-
-        case 9:
-            __asm__ volatile("mov %0, v9.d[0]":"=r"(ret));
-            break;
-
-        case 10:
-            __asm__ volatile("mov %0, v10.d[0]":"=r"(ret));
-            break;
-
-        case 11:
-            __asm__ volatile("mov %0, v11.d[0]":"=r"(ret));
-            break;
-
-        case 12:
-            __asm__ volatile("mov %0, v12.d[0]":"=r"(ret));
-            break;
-
-        case 13:
-            __asm__ volatile("mov %0, v13.d[0]":"=r"(ret));
-            break;
-
-        case 14:
-            __asm__ volatile("mov %0, v14.d[0]":"=r"(ret));
-            break;
-
-        case 15:
-            __asm__ volatile("mov %0, v15.d[0]":"=r"(ret));
-            break;
+        case 0:  __asm__ volatile("mov %0,  v0.d[0]":"=r"(ret));    break;
+        case 1:  __asm__ volatile("mov %0,  v1.d[0]":"=r"(ret));    break;
+        case 2:  __asm__ volatile("mov %0,  v2.d[0]":"=r"(ret));    break;
+        case 3:  __asm__ volatile("mov %0,  v3.d[0]":"=r"(ret));    break;
+        case 4:  __asm__ volatile("mov %0,  v4.d[0]":"=r"(ret));    break;
+        case 5:  __asm__ volatile("mov %0,  v5.d[0]":"=r"(ret));    break;
+        case 6:  __asm__ volatile("mov %0,  v6.d[0]":"=r"(ret));    break;
+        case 7:  __asm__ volatile("mov %0,  v7.d[0]":"=r"(ret));    break;
+        case 8:  __asm__ volatile("mov %0,  v8.d[0]":"=r"(ret));    break;
+        case 9:  __asm__ volatile("mov %0,  v9.d[0]":"=r"(ret));    break;
+        case 10: __asm__ volatile("mov %0, v10.d[0]":"=r"(ret));    break;
+        case 11: __asm__ volatile("mov %0, v11.d[0]":"=r"(ret));    break;
+        case 12: __asm__ volatile("mov %0, v12.d[0]":"=r"(ret));    break;
+        case 13: __asm__ volatile("mov %0, v13.d[0]":"=r"(ret));    break;
+        case 14: __asm__ volatile("mov %0, v14.d[0]":"=r"(ret));    break;
+        case 15: __asm__ volatile("mov %0, v15.d[0]":"=r"(ret));    break;
+        case 16: __asm__ volatile("mov %0, v16.d[0]":"=r"(ret));    break;
+        case 17: __asm__ volatile("mov %0, v17.d[0]":"=r"(ret));    break;
+        case 18: __asm__ volatile("mov %0, v18.d[0]":"=r"(ret));    break;
+        case 19: __asm__ volatile("mov %0, v19.d[0]":"=r"(ret));    break;
+        case 20: __asm__ volatile("mov %0, v20.d[0]":"=r"(ret));    break;
+        case 21: __asm__ volatile("mov %0, v21.d[0]":"=r"(ret));    break;
+        case 22: __asm__ volatile("mov %0, v22.d[0]":"=r"(ret));    break;
+        case 23: __asm__ volatile("mov %0, v23.d[0]":"=r"(ret));    break;
+        case 24: __asm__ volatile("mov %0, v24.d[0]":"=r"(ret));    break;
+        case 25: __asm__ volatile("mov %0, v25.d[0]":"=r"(ret));    break;
+        case 26: __asm__ volatile("mov %0, v26.d[0]":"=r"(ret));    break;
+        case 27: __asm__ volatile("mov %0, v27.d[0]":"=r"(ret));    break;
+        case 28: __asm__ volatile("mov %0, v28.d[0]":"=r"(ret));    break;
+        case 29: __asm__ volatile("mov %0, v29.d[0]":"=r"(ret));    break;
+        case 30: __asm__ volatile("mov %0, v30.d[0]":"=r"(ret));    break;
+        case 31: __asm__ volatile("mov %0, v31.d[0]":"=r"(ret));    break;
 
         default:
             break;
@@ -2248,70 +2341,38 @@ uint64_t get_fpn_as_double(int fpn) {
 void set_fpn_as_single(int fpn, uint32_t value) {
 
     switch (fpn) {
-        case 0:
-            __asm__ volatile("mov v0.s[0], %w0"::"r"(value));
-            break;
-
-        case 1:
-            __asm__ volatile("mov v1.s[0], %w0"::"r"(value));
-            break;
-
-        case 2:
-            __asm__ volatile("mov v2.s[0], %w0"::"r"(value));
-            break;
-
-        case 3:
-            __asm__ volatile("mov v3.s[0], %w0"::"r"(value));
-            break;
-
-        case 4:
-            __asm__ volatile("mov v4.s[0], %w0"::"r"(value));
-            break;
-
-        case 5:
-            __asm__ volatile("mov v5.s[0], %w0"::"r"(value));
-            break;
-
-        case 6:
-            __asm__ volatile("mov v6.s[0], %w0"::"r"(value));
-            break;
-
-        case 7:
-            __asm__ volatile("mov v7.s[0], %w0"::"r"(value));
-            break;
-
-        case 8:
-            __asm__ volatile("mov v8.s[0], %w0"::"r"(value));
-            break;
-
-        case 9:
-            __asm__ volatile("mov v9.s[0], %w0"::"r"(value));
-            break;
-
-        case 10:
-            __asm__ volatile("mov v10.s[0], %w0"::"r"(value));
-            break;
-
-        case 11:
-            __asm__ volatile("mov v11.s[0], %w0"::"r"(value));
-            break;
-
-        case 12:
-            __asm__ volatile("mov v12.s[0], %w0"::"r"(value));
-            break;
-
-        case 13:
-            __asm__ volatile("mov v13.s[0], %w0"::"r"(value));
-            break;
-
-        case 14:
-            __asm__ volatile("mov v14.s[0], %w0"::"r"(value));
-            break;
-
-        case 15:
-            __asm__ volatile("mov v15.s[0], %w0"::"r"(value));
-            break;
-
+        case 0:  __asm__ volatile("mov  v0.s[0], %w0"::"r"(value)); break;
+        case 1:  __asm__ volatile("mov  v1.s[0], %w0"::"r"(value)); break;
+        case 2:  __asm__ volatile("mov  v2.s[0], %w0"::"r"(value)); break;
+        case 3:  __asm__ volatile("mov  v3.s[0], %w0"::"r"(value)); break;
+        case 4:  __asm__ volatile("mov  v4.s[0], %w0"::"r"(value)); break;
+        case 5:  __asm__ volatile("mov  v5.s[0], %w0"::"r"(value)); break;
+        case 6:  __asm__ volatile("mov  v6.s[0], %w0"::"r"(value)); break;
+        case 7:  __asm__ volatile("mov  v7.s[0], %w0"::"r"(value)); break;
+        case 8:  __asm__ volatile("mov  v8.s[0], %w0"::"r"(value)); break;
+        case 9:  __asm__ volatile("mov  v9.s[0], %w0"::"r"(value)); break;
+        case 10: __asm__ volatile("mov v10.s[0], %w0"::"r"(value)); break;
+        case 11: __asm__ volatile("mov v11.s[0], %w0"::"r"(value)); break;
+        case 12: __asm__ volatile("mov v12.s[0], %w0"::"r"(value)); break;
+        case 13: __asm__ volatile("mov v13.s[0], %w0"::"r"(value)); break;
+        case 14: __asm__ volatile("mov v14.s[0], %w0"::"r"(value)); break;
+        case 15: __asm__ volatile("mov v15.s[0], %w0"::"r"(value)); break;
+        case 16: __asm__ volatile("mov v16.s[0], %w0"::"r"(value)); break;
+        case 17: __asm__ volatile("mov v17.s[0], %w0"::"r"(value)); break;
+        case 18: __asm__ volatile("mov v18.s[0], %w0"::"r"(value)); break;
+        case 19: __asm__ volatile("mov v19.s[0], %w0"::"r"(value)); break;
+        case 20: __asm__ volatile("mov v20.s[0], %w0"::"r"(value)); break;
+        case 21: __asm__ volatile("mov v21.s[0], %w0"::"r"(value)); break;
+        case 22: __asm__ volatile("mov v22.s[0], %w0"::"r"(value)); break;
+        case 23: __asm__ volatile("mov v23.s[0], %w0"::"r"(value)); break;
+        case 24: __asm__ volatile("mov v24.s[0], %w0"::"r"(value)); break;
+        case 25: __asm__ volatile("mov v25.s[0], %w0"::"r"(value)); break;
+        case 26: __asm__ volatile("mov v26.s[0], %w0"::"r"(value)); break;
+        case 27: __asm__ volatile("mov v27.s[0], %w0"::"r"(value)); break;
+        case 28: __asm__ volatile("mov v28.s[0], %w0"::"r"(value)); break;
+        case 29: __asm__ volatile("mov v29.s[0], %w0"::"r"(value)); break;
+        case 30: __asm__ volatile("mov v30.s[0], %w0"::"r"(value)); break;
+        case 31: __asm__ volatile("mov v31.s[0], %w0"::"r"(value)); break;
         default:
             break;
     }
@@ -2320,70 +2381,38 @@ void set_fpn_as_single(int fpn, uint32_t value) {
 void set_fpn_as_double(int fpn, uint64_t value) {
 
     switch (fpn) {
-        case 0:
-            __asm__ volatile("mov v0.d[0], %0"::"r"(value));
-            break;
-
-        case 1:
-            __asm__ volatile("mov v1.d[0], %0"::"r"(value));
-            break;
-
-        case 2:
-            __asm__ volatile("mov v2.d[0], %0"::"r"(value));
-            break;
-
-        case 3:
-            __asm__ volatile("mov v3.d[0], %0"::"r"(value));
-            break;
-
-        case 4:
-            __asm__ volatile("mov v4.d[0], %0"::"r"(value));
-            break;
-
-        case 5:
-            __asm__ volatile("mov v5.d[0], %0"::"r"(value));
-            break;
-
-        case 6:
-            __asm__ volatile("mov v6.d[0], %0"::"r"(value));
-            break;
-
-        case 7:
-            __asm__ volatile("mov v7.d[0], %0"::"r"(value));
-            break;
-
-        case 8:
-            __asm__ volatile("mov v8.d[0], %0"::"r"(value));
-            break;
-
-        case 9:
-            __asm__ volatile("mov v9.d[0], %0"::"r"(value));
-            break;
-
-        case 10:
-            __asm__ volatile("mov v10.d[0], %0"::"r"(value));
-            break;
-
-        case 11:
-            __asm__ volatile("mov v11.d[0], %0"::"r"(value));
-            break;
-
-        case 12:
-            __asm__ volatile("mov v12.d[0], %0"::"r"(value));
-            break;
-
-        case 13:
-            __asm__ volatile("mov v13.d[0], %0"::"r"(value));
-            break;
-
-        case 14:
-            __asm__ volatile("mov v14.d[0], %0"::"r"(value));
-            break;
-
-        case 15:
-            __asm__ volatile("mov v15.d[0], %0"::"r"(value));
-            break;
-
+        case 0:  __asm__ volatile("mov  v0.d[0], %0"::"r"(value));  break;
+        case 1:  __asm__ volatile("mov  v1.d[0], %0"::"r"(value));  break;
+        case 2:  __asm__ volatile("mov  v2.d[0], %0"::"r"(value));  break;
+        case 3:  __asm__ volatile("mov  v3.d[0], %0"::"r"(value));  break;
+        case 4:  __asm__ volatile("mov  v4.d[0], %0"::"r"(value));  break;
+        case 5:  __asm__ volatile("mov  v5.d[0], %0"::"r"(value));  break;
+        case 6:  __asm__ volatile("mov  v6.d[0], %0"::"r"(value));  break;
+        case 7:  __asm__ volatile("mov  v7.d[0], %0"::"r"(value));  break;
+        case 8:  __asm__ volatile("mov  v8.d[0], %0"::"r"(value));  break;
+        case 9:  __asm__ volatile("mov  v9.d[0], %0"::"r"(value));  break;
+        case 10: __asm__ volatile("mov v10.d[0], %0"::"r"(value));  break;
+        case 11: __asm__ volatile("mov v11.d[0], %0"::"r"(value));  break;
+        case 12: __asm__ volatile("mov v12.d[0], %0"::"r"(value));  break;
+        case 13: __asm__ volatile("mov v13.d[0], %0"::"r"(value));  break;
+        case 14: __asm__ volatile("mov v14.d[0], %0"::"r"(value));  break;
+        case 15: __asm__ volatile("mov v15.d[0], %0"::"r"(value));  break;
+        case 16: __asm__ volatile("mov v16.d[0], %0"::"r"(value));  break;
+        case 17: __asm__ volatile("mov v17.d[0], %0"::"r"(value));  break;
+        case 18: __asm__ volatile("mov v18.d[0], %0"::"r"(value));  break;
+        case 19: __asm__ volatile("mov v19.d[0], %0"::"r"(value));  break;
+        case 20: __asm__ volatile("mov v20.d[0], %0"::"r"(value));  break;
+        case 21: __asm__ volatile("mov v21.d[0], %0"::"r"(value));  break;
+        case 22: __asm__ volatile("mov v22.d[0], %0"::"r"(value));  break;
+        case 23: __asm__ volatile("mov v23.d[0], %0"::"r"(value));  break;
+        case 24: __asm__ volatile("mov v24.d[0], %0"::"r"(value));  break;
+        case 25: __asm__ volatile("mov v25.d[0], %0"::"r"(value));  break;
+        case 26: __asm__ volatile("mov v26.d[0], %0"::"r"(value));  break;
+        case 27: __asm__ volatile("mov v27.d[0], %0"::"r"(value));  break;
+        case 28: __asm__ volatile("mov v28.d[0], %0"::"r"(value));  break;
+        case 29: __asm__ volatile("mov v29.d[0], %0"::"r"(value));  break;
+        case 30: __asm__ volatile("mov v30.d[0], %0"::"r"(value));  break;
+        case 31: __asm__ volatile("mov v31.d[0], %0"::"r"(value));  break;
         default:
             break;
     }
@@ -2986,7 +3015,7 @@ int SYSPageFaultReadHandler(uint32_t vector, uint64_t *ctx, uint64_t elr, uint64
         }
     }
     /* FLDD post-index */
-    else if ((opcode & 0xfee00c00) == 0xbc400c00)
+    else if ((opcode & 0xfee00c00) == 0xfc400c00)
     {
         int16_t offset = ((int16_t)(opcode >> 5)) >> 7;
         uint64_t ptr = SYSGetValueFromReg((opcode >> 5) & 31, ctx);
@@ -3076,7 +3105,7 @@ int SYSPageFaultReadHandler(uint32_t vector, uint64_t *ctx, uint64_t elr, uint64
         SYSPutValueToReg(ptr + offset, (opcode >> 5) & 31, ctx);
     }
     /* LDPSW */
-    if ((opcode & 0xffc00000) == 0x69400000)
+    else if ((opcode & 0xffc00000) == 0x69400000)
     {
         size = 4;
         
@@ -3232,7 +3261,7 @@ int SYSPageFaultReadHandler(uint32_t vector, uint64_t *ctx, uint64_t elr, uint64
         }
     }
     /* LDXR register - no exclusive in this case!!! But m68k bus does not support it anyway */
-    else if ((opcode & 0x3ffffc00) == 0x085f7c00)
+    else if ((opcode & 0x3fff7c00) == 0x085f7c00)
     {
         uint64_t tmp = 0;
         handled = SYSReadValFromAddr(&tmp, NULL, size, far);
@@ -3672,13 +3701,15 @@ void SYSHandler(uint32_t vector, uint64_t *ctx)
         kprintf("[JIT:SYS] Failed instruction: %08x\n", LE32(*(uint32_t*)elr));
         uint32_t *ptr = (uint32_t *)elr;
         
-        disasm_open();
+        /* disasm_open: gone in 26.0 */
 
         for (int i=-4; i < 5; i++) {
             kprintf("[JIT:SYS] %08x\n", LE32(ptr[i]));
         }
 
+#ifdef EMU68_ENABLE_DISASM
         disasm_print_arm_only(ptr);
+#endif
 
         for (int i=0; i < 16; i++)
         {
@@ -3700,8 +3731,12 @@ void IRQHandler(uint32_t , uint64_t *)
    
     cpu_id &= 3;
 
-    /* Core 3 received IRQ */
+    /* The core of the PowerPC JIT received IRQ (start.c, PPC_CORE) */
+#ifdef FRF_VIRTUAL_AGA
+    if (cpu_id == 2) {
+#else
     if (cpu_id == 3) {
+#endif
         uint64_t tmp;
         uint32_t id = 0;
 

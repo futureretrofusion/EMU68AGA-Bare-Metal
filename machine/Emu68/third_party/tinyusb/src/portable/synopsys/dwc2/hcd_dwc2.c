@@ -43,7 +43,7 @@ enum {
 };
 
 enum {
-  HCD_XFER_PERIOD_SPLIT_NYET_MAX = 3,
+  HCD_XFER_PERIOD_SPLIT_NYET_MAX = 6, // complete-splits up to the end of the hub's frame, see handle_sof_irq()
   HCD_FRAME_NUMBER_MASK = 0x3fff,
   HCD_FRAME_COUNT = HCD_FRAME_NUMBER_MASK + 1
 };
@@ -174,8 +174,17 @@ bool hcd_dcache_clean_invalidate(const void* addr, uint32_t data_size) {
 #endif
 
 // Allocate a channel for new transfer
-TU_ATTR_ALWAYS_INLINE static inline uint8_t channel_alloc(dwc2_regs_t* dwc2) {
+// The BCM2837 has only 8. Interrupt endpoints leave two of them to control and bulk, otherwise a few input devices
+// polled in the same frame would make a drive access or an enumeration fail.
+TU_ATTR_ALWAYS_INLINE static inline uint8_t channel_alloc(dwc2_regs_t* dwc2, bool is_period) {
   const uint8_t max_channel = dwc2_channel_count(dwc2);
+  if (is_period) {
+    uint8_t n = 0;
+    for (uint8_t ch_id = 0; ch_id < max_channel; ch_id++) {
+      if (!_hcd_data.xfer[ch_id].allocated) n++;
+    }
+    if (n <= 2) return TUSB_INDEX_INVALID_8;
+  }
   for (uint8_t ch_id = 0; ch_id < max_channel; ch_id++) {
     hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
     if (!xfer->allocated) {
@@ -802,6 +811,8 @@ static void channel_xfer_out_wrapup(dwc2_regs_t* dwc2, uint8_t ch_id) {
 static bool channel_txfifo_write(dwc2_regs_t* dwc2, uint8_t ch_id, bool is_periodic);
 #endif
 static void periodic_xfer_defer(dwc2_regs_t* dwc2, hcd_endpoint_t* edpt, uint32_t uframe_countdown);
+volatile uint32_t frf_dwc2_stat[4];
+static uint16_t frf_sof_last;
 
 static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_periodic_out) {
   hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
@@ -935,8 +946,8 @@ static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_peri
 
 // kick-off transfer with an endpoint
 static bool edpt_xfer_kickoff(dwc2_regs_t* dwc2, uint8_t ep_id) {
-  uint8_t ch_id = channel_alloc(dwc2);
-  TU_ASSERT(ch_id < 16); // all channel are in used
+  uint8_t ch_id = channel_alloc(dwc2, channel_is_periodic(_hcd_data.edpt[ep_id].hcchar));
+  if (ch_id >= 16) return false; // all channels are in use
   hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
   xfer->ep_id = ep_id;
   xfer->result = XFER_RESULT_INVALID;
@@ -949,8 +960,8 @@ static bool edpt_xfer_kickoff(dwc2_regs_t* dwc2, uint8_t ep_id) {
   }
   if (channel_is_periodic(_hcd_data.edpt[ep_id].hcchar)) {
     edpt->periodic_phase = 1;
-    edpt->xfer_pending = 0;
   }
+  edpt->xfer_pending = 0;
   return result;
 }
 
@@ -979,6 +990,7 @@ static void periodic_xfer_defer(dwc2_regs_t* dwc2, hcd_endpoint_t* edpt, uint32_
   if (0 == (dwc2->gintmsk & GINTMSK_SOFM)) {
     dwc2->gintsts = GINTSTS_SOF;
     dwc2->gintmsk |= GINTMSK_SOFM;
+    frf_sof_last = (uint16_t) (dwc2->hfnum & HCD_FRAME_NUMBER_MASK);
   }
 
   dwc2->gahbcfg = gahbcfg;
@@ -1020,9 +1032,16 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t * 
         return true;
       }
     }
+    if (edpt->hcsplt_bm.split_en) {
+      periodic_xfer_defer(dwc2, edpt, 0); // handle_sof_irq() picks the microframe
+      return true;
+    }
   }
 
-  return edpt_xfer_kickoff(dwc2, ep_id);
+  if (!edpt_xfer_kickoff(dwc2, ep_id)) {
+    periodic_xfer_defer(dwc2, edpt, 0); // no channel free: the next start of (micro)frame tries again
+  }
+  return true;
 }
 
 // Abort a queued transfer. Note: it can only abort transfer that has not been started
@@ -1068,7 +1087,25 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
   const uint8_t ch_id = channel_find_enabled(dwc2, dev_addr, ep_num, ep_dir);
   if (ch_id < 16) {
     dwc2_channel_t* channel = &dwc2->channel[ch_id];
+    hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
+    if (dma_host_enabled(dwc2)) {
+      // Without this mark the halt below looked like a NAK to retry, or like nothing at all, and the channel was lost.
+      edpt->aborting = 1;
+      xfer->aborting = true;
+    }
     channel_disable(dwc2, channel);
+    if (dma_host_enabled(dwc2)) {
+      // It halts within microseconds; retire it here so that the endpoint can be used again at once.
+      for (uint32_t i = 0; i < 2000 && !(channel->hcint & HCINT_HALTED); i++) {}
+      if (channel->hcint & HCINT_HALTED) {
+        const dwc2_channel_tsize_t hctsiz = {.value = channel->hctsiz};
+        channel->hcint = 0xFFFFFFFFu;
+        edpt->next_pid = hctsiz.pid;
+        edpt->aborting = 0;
+        xfer->aborting = false;
+        channel_dealloc(dwc2, ch_id);
+      }
+    }
   }
 
   return true;
@@ -1103,6 +1140,9 @@ bool hcd_edpt_clear_stall(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
 //--------------------------------------------------------------------
 
 // retry an IN transfer, channel must be halted
+// FRF: what goes wrong between a hub and an input device, for the menu: complete-splits given up (a report is lost),
+// tokens that missed their microframe, reports dropped for their data toggle, most microframes between two looks at SOF.
+
 static void channel_xfer_in_retry(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hcint) {
   hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
   hcd_endpoint_t* edpt = &_hcd_data.edpt[xfer->ep_id];
@@ -1112,7 +1152,17 @@ static void channel_xfer_in_retry(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
   if (channel_is_periodic(hcchar.value)){
     const dwc2_channel_split_t hcsplt = {.value = channel->hcsplt};
     // retry immediately for periodic split NYET if we haven't reach max retry
-    if (hcsplt.split_en && hcsplt.split_compl && (hcint & HCINT_NYET || xfer->halted_nyet)) {
+    // FRF: a complete-split that came too late for its microframe (frame overrun) is repeated as well: the hub may still
+    // hold the report, and the device, which has its ACK, will not send it again.
+    if (hcint & HCINT_FARME_OVERRUN) frf_dwc2_stat[1]++;
+    if (hcsplt.split_en && !hcsplt.split_compl && (hcint & HCINT_FARME_OVERRUN)) {
+      const dwc2_channel_tsize_t hctsiz = {.value = channel->hctsiz};
+      if (hcchar.ep_type != HCCHAR_EPTYPE_ISOCHRONOUS) edpt->next_pid = hctsiz.pid;
+      periodic_xfer_defer(dwc2, edpt, 0); // the start-split never left: again in the next frame, not a whole interval later
+      channel_dealloc(dwc2, ch_id);
+      return;
+    }
+    if (hcsplt.split_en && hcsplt.split_compl && (hcint & (HCINT_NYET | HCINT_FARME_OVERRUN) || xfer->halted_nyet)) {
       xfer->period_split_nyet_count++;
       xfer->halted_nyet = 0;
       if (xfer->period_split_nyet_count < HCD_XFER_PERIOD_SPLIT_NYET_MAX) {
@@ -1122,6 +1172,7 @@ static void channel_xfer_in_retry(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
         return;
       } else {
         // too many NYET, de-allocate channel with below code
+        frf_dwc2_stat[0]++;
         xfer->period_split_nyet_count = 0;
       }
     }
@@ -1557,6 +1608,7 @@ static bool handle_channel_in_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
     } else if (hcint & (HCINT_NAK | HCINT_DATATOGGLE_ERR)) {
       xfer->err_count = 0;
       channel->hcintmsk &= ~(HCINT_NAK | HCINT_DATATOGGLE_ERR);
+      if ((hcint & HCINT_DATATOGGLE_ERR) && channel_is_periodic(channel->hcchar)) frf_dwc2_stat[2]++;
       hcsplt.split_compl = 0; // restart with start-split
       channel->hcsplt = hcsplt.value;
       // Persistent split bulk/control IN NAK (e.g. idle polled endpoint): re-enabling immediately storms
@@ -1760,6 +1812,37 @@ static void handle_channel_irq(uint8_t rhport, bool in_isr) {
 }
 
 // SOF is enabled for scheduled periodic transfer
+// Interrupt channels of a closed endpoint are left to halt by themselves. One that does not would be lost for good, and
+// with it, after a few unplugged devices, all of USB: give it 20 ms, then disable it, then take it back.
+void frf_hcd_channel_watch(uint32_t now_ms) {
+  static uint32_t since[DWC2_CHANNEL_COUNT_MAX];
+  static uint8_t  step[DWC2_CHANNEL_COUNT_MAX];
+  dwc2_regs_t* dwc2 = DWC2_REG(0);
+  const uint8_t max_channel = dwc2_channel_count(dwc2);
+  for (uint8_t ch_id = 0; ch_id < max_channel; ch_id++) {
+    hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
+    dwc2_channel_t* channel = &dwc2->channel[ch_id];
+    if (!xfer->allocated || !(xfer->closing || xfer->aborting)) { step[ch_id] = 0; continue; }
+    if (!step[ch_id]) { step[ch_id] = 1; since[ch_id] = now_ms; continue; }
+    if (now_ms - since[ch_id] < 20u) continue;
+    since[ch_id] = now_ms;
+    if (step[ch_id] == 1) {
+      step[ch_id] = 2;
+      channel->hcintmsk |= HCINT_HALTED;
+      channel->hcchar |= HCCHAR_CHDIS | HCCHAR_CHENA;
+    } else {
+      hcd_endpoint_t* edpt = &_hcd_data.edpt[xfer->ep_id];
+      const bool closing = xfer->closing;
+      step[ch_id] = 0;
+      channel->hcintmsk = 0;
+      channel->hcint = 0xFFFFFFFFu;
+      xfer->aborting = false;
+      channel_dealloc(dwc2, ch_id);
+      if (closing) edpt_dealloc(edpt); else edpt->aborting = 0;
+    }
+  }
+}
+
 static bool handle_sof_irq(uint8_t rhport, bool in_isr) {
   (void) in_isr;
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
@@ -1768,16 +1851,31 @@ static bool handle_sof_irq(uint8_t rhport, bool in_isr) {
   bool more_isr = false;
 
   // If highspeed then SOF is 125us, else 1ms
+  // FRF: polled, not interrupt driven: count the (micro)frames that really went by, else every late look stretches
+  // the polling interval of all input devices.
+  const uint16_t frame_now = (uint16_t) (dwc2->hfnum & HCD_FRAME_NUMBER_MASK);
+  const uint32_t frames = (uint16_t) (frame_now - frf_sof_last) & HCD_FRAME_NUMBER_MASK;
+  frf_sof_last = frame_now;
+  if (frames > frf_dwc2_stat[3] && frames < 2048u) frf_dwc2_stat[3] = frames; // more is the counter starting again
   const uint32_t ucount = (hprt_speed_get(dwc2) == TUSB_SPEED_HIGH ? 1 : 8);
+  // at least this one, as ever; at most 1 ms at a time, because the counter also jumps (port reset)
+  const uint32_t went_by = frames * ucount <= ucount ? ucount : tu_min32(frames * ucount, 8u);
 
   for(uint8_t ep_id = 0; ep_id < CFG_TUH_DWC2_ENDPOINT_MAX; ep_id++) {
     hcd_endpoint_t *edpt = &_hcd_data.edpt[ep_id];
     if (edpt->closing == 0) {
-      if (edpt->hcchar_bm.enable && channel_is_periodic(edpt->hcchar) && edpt->xfer_pending) {
+      if (edpt->hcchar_bm.enable && edpt->xfer_pending) {
         if (edpt->uframe_countdown > 0) {
-          edpt->uframe_countdown -= tu_min32(ucount, edpt->uframe_countdown);
+          edpt->uframe_countdown -= tu_min32(went_by, edpt->uframe_countdown);
         }
         if (edpt->uframe_countdown == 0) {
+          // Full/low speed device behind a high speed hub: begin early in the frame (start-split in microframe 0-3).
+          // Begun in the last ones, the hub drops the data at the frame boundary before it can be collected (USB 2.0
+          // 11.18), which loses input reports; the more devices share one hub, the more often.
+          if (edpt->hcsplt_bm.split_en && ((dwc2->hfnum + 1u) & 7u) > 3u) {
+            more_isr = true;
+            continue;
+          }
           if (!edpt_xfer_kickoff(dwc2, ep_id)) {
             edpt->uframe_countdown = ucount; // failed to start, try again next frame
           }

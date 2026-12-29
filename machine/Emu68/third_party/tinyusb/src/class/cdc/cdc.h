@@ -289,12 +289,21 @@ typedef struct TU_ATTR_PACKED {
   uint8_t bDataInterface;
 }cdc_desc_func_call_management_t;
 
+#if TU_BYTE_ORDER == TU_BIG_ENDIAN     /* FRF: bits count from the other end here */
+typedef struct TU_ATTR_PACKED {
+  uint8_t TU_RESERVED                             : 4;
+  uint8_t support_notification_network_connection : 1;
+  uint8_t support_send_break                      : 1;
+  uint8_t support_line_request                    : 1;
+  uint8_t support_comm_request                    : 1;
+#else
 typedef struct TU_ATTR_PACKED {
   uint8_t support_comm_request                    : 1; ///< Device supports the request combination of Set_Comm_Feature, Clear_Comm_Feature, and Get_Comm_Feature.
   uint8_t support_line_request                    : 1; ///< Device supports the request combination of Set_Line_Coding, Set_Control_Line_State, Get_Line_Coding, and the notification Serial_State.
   uint8_t support_send_break                      : 1; ///< Device supports the request Send_Break
   uint8_t support_notification_network_connection : 1; ///< Device supports the notification Network_Connection.
   uint8_t TU_RESERVED                             : 4;
+#endif
 }cdc_acm_capability_t;
 
 TU_VERIFY_STATIC(sizeof(cdc_acm_capability_t) == 1, "mostly problem with compiler");

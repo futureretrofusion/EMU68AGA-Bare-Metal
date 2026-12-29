@@ -95,8 +95,37 @@ int frf_native_usb_reboot_requested(void)
 {
     return frf_native_keyboard_take_reboot(&native_keyboard);
 }
-void frf_usb_guest_start(void) {}
-int frf_usb_early_startup_active(void) { return 0; }
+/* Early Startup: both mouse buttons are held for Kickstart while it looks at them. */
+static volatile uint8_t early_requested,guest_started;
+static volatile uint64_t early_deadline;
+static uint64_t early_now(void) { uint64_t t; __asm__ volatile("mrs %0, CNTVCT_EL0":"=r"(t)); return t; }
+int frf_native_early_startup_request(void)
+{
+    if(__atomic_load_n(&guest_started,__ATOMIC_ACQUIRE))return 0;
+    if(!early_requested)kprintf("[USB] Ctrl+Shift+F12: Early Startup requested\n");
+    early_requested=1;
+    return 1;
+}
+static volatile uint8_t menu_requested;
+int frf_native_boot_menu_request(void)
+{
+    if(__atomic_load_n(&guest_started,__ATOMIC_ACQUIRE))return 0;
+    menu_requested=1;
+    return 1;
+}
+int frf_native_boot_menu_asked(void) { return __atomic_load_n(&menu_requested,__ATOMIC_ACQUIRE); }
+int frf_native_boot_menu_wanted(void) { return __atomic_exchange_n(&menu_requested,0u,__ATOMIC_ACQ_REL); }
+void frf_usb_guest_start(void)
+{
+    uint64_t hz; __asm__ volatile("mrs %0, CNTFRQ_EL0":"=r"(hz));
+    if(early_requested)__atomic_store_n(&early_deadline,early_now()+hz*12u,__ATOMIC_RELEASE);
+    __atomic_store_n(&guest_started,1u,__ATOMIC_RELEASE);
+}
+int frf_usb_early_startup_active(void)
+{
+    const uint64_t d=__atomic_load_n(&early_deadline,__ATOMIC_ACQUIRE);
+    return d && (int64_t)(d-early_now())>0;
+}
 
 
 /* Raspberry Pi property mailbox, device 3 = USB HCD.

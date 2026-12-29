@@ -12,11 +12,15 @@ jobs:
     # well on Windows or Mac.  You can convert this to a matrix build if you need
     # cross-platform coverage.
     # See: https://docs.github.com/en/actions/configuring-and-managing-workflows/configuring-a-workflow#configuring-a-build-matrix
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
 
     strategy:
       matrix:
-        targ: [raspi, pistorm, pistorm-classic]
+        targ: [raspi, pistorm, pistorm-classic, pistorm5]
+        # The PiStorm32-lite bitstream for Pi5 is licensed for official Emu68 builds only,
+        # so forks must neither build nor upload this target.
+        exclude:
+        - targ: ${{ github.repository != 'michalsc/Emu68' && 'pistorm5' || 'none' }}
 
     steps:
     - uses: actions/checkout@v7
@@ -30,11 +34,11 @@ jobs:
       # Some projects don't allow in-source building, so create a separate build directory
       # We'll use this as our working directory for all subsequent commands
       run: |
-        sudo apt update
-        sudo apt upgrade -y
-        sudo apt install -y build-essential ninja-build device-tree-compiler xxd
-        sudo apt install -y gcc-14-aarch64-linux-gnu g++-14-aarch64-linux-gnu
-        sudo apt install -y gcc-14-powerpc-linux-gnu g++-14-powerpc-linux-gnu
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          build-essential ninja-build device-tree-compiler xxd zip \
+          gcc-15-aarch64-linux-gnu g++-15-aarch64-linux-gnu \
+          gcc-15-powerpc-linux-gnu g++-15-powerpc-linux-gnu
         sudo cp /usr/aarch64-linux-gnu/include/gnu/stubs-lp64.h /usr/aarch64-linux-gnu/include/gnu/stubs-lp64_be.h
         cmake -E make_directory ${{runner.workspace}}/build
         cmake -E make_directory ${{runner.workspace}}/install
@@ -72,6 +76,12 @@ jobs:
       # The CMake binaries on the Github Actions machines are (as of this writing) 3.12
       run: cmake $GITHUB_WORKSPACE -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DCMAKE_INSTALL_PREFIX=${{runner.workspace}}/install -DTARGET=raspi64 -DVARIANT=pistorm-classic -DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/toolchains/aarch64-linux-gnu.cmake
 
+    - name: Configure CMake - PiStorm Pi5
+      if: ${{ matrix.targ == 'pistorm5' }}
+      shell: bash
+      working-directory: ${{runner.workspace}}/build
+      run: cmake $GITHUB_WORKSPACE -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DCMAKE_INSTALL_PREFIX=${{runner.workspace}}/install -DTARGET=bcm2712 -DVARIANT=pistorm -DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/toolchains/aarch64-linux-gnu.cmake
+
     - name: Build
       working-directory: ${{runner.workspace}}/build
       shell: bash
@@ -106,22 +116,21 @@ jobs:
   deploy:
     runs-on: ubuntu-24.04
     needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
 
-    strategy:
-      matrix:
-        targ: [raspi, pistorm, pistorm-classic]
-
-    steps:  
-    - name: Download Artifact
+    steps:
+    - name: Download Artifacts
       uses: actions/download-artifact@v7
       with:
-        name: emu68-archive-${{matrix.targ}}
+        pattern: emu68-archive-*
+        merge-multiple: true
         path: ${{runner.workspace}}/uploads
-    
+
     - name: Release
-      uses: softprops/action-gh-release@v1
-      if: startsWith(github.ref, 'refs/tags/')
+      uses: softprops/action-gh-release@v3
       with:
-        files: ${{runner.workspace}}/uploads/**
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        draft: true
+        files: ${{runner.workspace}}/uploads/*.zip
+        fail_on_unmatched_files: true

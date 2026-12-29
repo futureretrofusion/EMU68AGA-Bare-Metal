@@ -9,25 +9,26 @@
 #include "tusb.h"
 #include "host/usbh_pvt.h"
 #include "frf_xpad_360_wireless.h"
-#define FRF_XPAD_MAX 4u
+#define FRF_XPAD_MAX 8u   /* one receiver alone has four slots */
 
 struct frf_xpad {
     uint8_t addr,itf,ep_in,ep_out,kind;
     uint8_t configured,in_flight,out_flight,send_init,init_step;
     uint8_t receiver_slot,receiver_connected,receiver_led;
-    uint8_t receiver_last_valid,receiver_last_len;
-    uint8_t receiver_last[64];
     uint32_t receiver_next_poll;
     uint16_t vid,pid,ep_size;
     uint8_t ep_xfer_type;
     uint32_t packets,errors,decode;
+    uint16_t joy; uint8_t shown; uint32_t buttons;
     uint8_t report[64] __attribute__((aligned(64)));
     uint8_t tx[64] __attribute__((aligned(64)));
 };
 static struct frf_xpad xpads[FRF_XPAD_MAX];
 static uint32_t xpad_packets,xpad_errors;
-/* Stable wireless owner of joystick port 1. Never take mouse port 0. */
-static int receiver_owner=-1;
+/* Ports are shared with the HID pads (frf_tinyusb_pad.c). */
+extern int frf_pad_order_port(uint16_t key),frf_pad_order_claim(uint16_t key);
+extern void frf_pad_order_release(uint16_t key);
+static uint16_t pad_key(const struct frf_xpad *p) { return (uint16_t)(p->addr|(p->kind==4u?((unsigned)p->receiver_slot+1u)<<8:0u)); }
 /* R16 passive vendor-FF/00/FF probe. The R14 photo showed a 2404:0078
    vendor interface; this is NOT proof it belongs to the gamepad.
    Capture only its interrupt-IN bytes, with no guessed joystick mapping
@@ -139,6 +140,7 @@ int frf_xpad_interface_kind(uint16_t vid,uint16_t pid,
 static int16_t le_s16(const uint8_t *b) {
     return (int16_t)((uint16_t)b[0]|((uint16_t)b[1]<<8));
 }
+static uint16_t dec_joy; static uint32_t dec_buttons;
 static void publish_joy(int x,int y,int up,int down,int left,int right,int fire)
 {
     left  |= x < -10000;
@@ -150,19 +152,20 @@ static void publish_joy(int x,int y,int up,int down,int left,int right,int fire)
     const uint16_t joy=(uint16_t)
        ((left?0x0200u:0u)|(((left!=0)^(up!=0))?0x0100u:0u)|
         (right?0x0002u:0u)|(((right!=0)^(down!=0))?0x0001u:0u));
-    aga_virtual_joy_set(1,joy,fire);
+    dec_joy=joy; if(fire)dec_buttons|=1u;
 }
 int frf_xpad_decode_report(int kind,const uint8_t *b,uint16_t len)
 {
     if(!b) return 0;
     int dp=0,x=0,y=0,fire=0;
+    dec_buttons=0;
     if(kind==1 || kind==4) {
         frf_xpad_360_buttons pad;
         if(!frf_xpad_360_unpack(kind==4,b,len,&pad)) return 0;
         dp=pad.dpad;x=pad.x;y=-(int)pad.y;
         /* A is fire1, B fire2, X fire3; Y is NOT another fire1. */
         fire=(pad.face&0x10u)!=0u;
-        aga_virtual_pad_buttons(1,(uint32_t)(fire!=0) |
+        dec_buttons=((uint32_t)(fire!=0) |
                               ((pad.face&0x20u)?2u:0u) |
                               ((pad.face&0x40u)?4u:0u) |
                               ((pad.face&0x80u)?8u:0u));
@@ -170,38 +173,32 @@ int frf_xpad_decode_report(int kind,const uint8_t *b,uint16_t len)
         if(len<18u || b[0]!=0x20u) return 0;
         dp=b[5]&0x0fu;
         x=le_s16(b+10);y=-(int)le_s16(b+12);
-        fire=((b[4]&0xf0u)!=0u) || ((b[5]&0x30u)!=0u);
+        fire=(b[4]&0x10u)!=0u || (b[5]&0x30u)!=0u;              /* A or a shoulder; B fire 2, X fire 3 */
+        dec_buttons=((b[4]&0x20u)?2u:0u)|((b[4]&0x40u)?4u:0u)|((b[4]&0x80u)?8u:0u);
     } else return 0;
     publish_joy(x,y,(dp&1)!=0,(dp&2)!=0,(dp&4)!=0,(dp&8)!=0,fire);
     return 1;
 }
-/* Sticky port-1 arbitration and last-good replay on controller handoff.
- * Never publish a secondary receiver on port 0 or steal an active owner. */
-static void receiver_choose_owner(void)
+/* Publish a decoded report on whichever port this pad owns. The joystick map (/emu68/joystick) stays HID only. */
+static void pad_show(struct frf_xpad *p,int claim)
 {
-    if(receiver_owner>=0 && (unsigned)receiver_owner<FRF_XPAD_MAX &&
-       xpads[receiver_owner].addr && xpads[receiver_owner].kind==4u &&
-       xpads[receiver_owner].receiver_connected) return;
-    receiver_owner=-1;
-    for(unsigned i=0;i<FRF_XPAD_MAX;i++) {
-        if(xpads[i].addr && xpads[i].kind==4u &&
-           xpads[i].receiver_connected) {
-            receiver_owner=(int)i;
-            break;
-        }
-    }
-    aga_virtual_joy_set(1,0,0);
-    aga_virtual_pad_buttons(1,0);
-    if(receiver_owner>=0) {
-        const struct frf_xpad *p=&xpads[receiver_owner];
-        if(p->receiver_last_valid)
-            (void)frf_xpad_decode_report(4,p->receiver_last,
-                                         p->receiver_last_len);
-    }
+    const int port=claim?frf_pad_order_claim(pad_key(p)):frf_pad_order_port(pad_key(p));
+    if(port<0 || !p->shown)return;
+    aga_virtual_joy_set(port,p->joy,(p->buttons&1u)!=0u);
+    aga_virtual_pad_buttons(port,p->buttons);
+}
+static int pad_input(struct frf_xpad *p,const uint8_t *b,uint16_t len)
+{
+    if(!frf_xpad_decode_report(p->kind,b,len))return 0;
+    p->joy=dec_joy; p->buttons=dec_buttons; p->shown=1; pad_show(p,1);
+    return 1;
+}
+void frf_xpad_republish(void)
+{
+    for(unsigned i=0;i<FRF_XPAD_MAX;i++)if(xpads[i].addr)pad_show(&xpads[i],0);
 }
 static bool driver_init(void) {
     memset(xpads,0,sizeof(xpads));
-    receiver_owner=-1;
     return true;
 }
 static bool driver_deinit(void) { return true; }
@@ -344,32 +341,17 @@ static bool driver_xfer_cb(uint8_t addr,uint8_t ep,xfer_result_t result,uint32_t
                     p->receiver_connected=(uint8_t)active;
                     if(!active) {
                         p->receiver_led=0u;
-                        p->receiver_last_valid=0u;
+                        p->shown=0u;
+                        frf_pad_order_release(pad_key(p));
                     }
-                    receiver_choose_owner();
-                } else {
-                    frf_xpad_360_buttons parsed;
-                    if(frf_xpad_360_unpack(1,p->report,(uint16_t)count,
-                                          &parsed)) {
-                        if(!p->receiver_connected && p->ep_out)
-                            p->send_init=2u;
-                        p->receiver_connected=1u;
-                        p->receiver_last_len=(uint8_t)count;
-                        memcpy(p->receiver_last,p->report,count);
-                        p->receiver_last_valid=1u;
-                        const int old_owner=receiver_owner;
-                        receiver_choose_owner();
-                        if(receiver_owner==(int)(p-xpads)) {
-                            if(old_owner!=receiver_owner &&
-                               old_owner<0) ++p->decode;
-                            else if(frf_xpad_decode_report(4,p->report,
-                                                  (uint16_t)count))
-                                ++p->decode;
-                        }
-                    }
+                } else if(pad_input(p,p->report,(uint16_t)count)) {
+                    if(!p->receiver_connected && p->ep_out)
+                        p->send_init=2u;
+                    p->receiver_connected=1u;
+                    ++p->decode;
                 }
             } else if(count<=sizeof(p->report) &&
-                      frf_xpad_decode_report(p->kind,p->report,(uint16_t)count))
+                      pad_input(p,p->report,(uint16_t)count))
                 ++p->decode;
         } else if(ep==p->ep_out && p->kind==2) {
             ++p->init_step;
@@ -392,19 +374,32 @@ static bool driver_xfer_cb(uint8_t addr,uint8_t ep,xfer_result_t result,uint32_t
 }
 static void driver_close(uint8_t addr)
 {
-    unsigned wired_cleared=0u;
     for(unsigned i=0;i<FRF_XPAD_MAX;i++) {
         struct frf_xpad *p=&xpads[i];
         if(p->addr!=addr) continue;
-        if(p->kind==1u || p->kind==2u) wired_cleared=1u;
+        const uint16_t key=pad_key(p);
         memset(p,0,sizeof(*p));
-    }
-    if(receiver_owner>=0) receiver_choose_owner();
-    if(wired_cleared) {
-        aga_virtual_joy_set(1,0,0);
-        aga_virtual_pad_buttons(1,0);
+        frf_pad_order_release(key);
     }
 }
+/* frf_usb_lend.c: a pad of the ROM's driver while AmigaOS stands still */
+void frf_xpad_lend_open(uint8_t addr,uint8_t itf,int kind,uint8_t slot,uint16_t vid,uint16_t pid)
+{
+    struct frf_xpad *p=free_slot();
+    if(!p || find_interface(addr,itf))return;
+    memset(p,0,sizeof(*p));
+    p->addr=addr; p->itf=itf; p->kind=(uint8_t)kind; p->receiver_slot=slot; p->vid=vid; p->pid=pid;
+}
+void frf_xpad_lend_report(uint8_t addr,uint8_t itf,const uint8_t *b,uint16_t len)
+{
+    struct frf_xpad *p=find_interface(addr,itf); int active=0;
+    if(!p)return;
+    if(p->kind==4u && frf_xpad_360_receiver_presence(b,len,&active)){
+        p->receiver_connected=(uint8_t)active;
+        if(!active){ p->shown=0u; frf_pad_order_release(pad_key(p)); }
+    }else if(pad_input(p,b,len) && p->kind==4u)p->receiver_connected=1u;
+}
+void frf_xpad_lend_close(uint8_t addr){ if(addr)driver_close(addr); }
 extern bool frf_ua_init(void),frf_ua_deinit(void);
 extern uint16_t frf_ua_open(uint8_t,uint8_t,const tusb_desc_interface_t*,uint16_t);
 extern bool frf_ua_set_config(uint8_t,uint8_t);

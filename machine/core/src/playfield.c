@@ -130,19 +130,21 @@ void pf_reset(aga_t *a)
    počinje kao sadašnja paleta; svaki upis boje od tada ide u obje. */
 void aga_set_ecs(aga_t *a, int on)
 {
+    const int always = a->cfg.machine != 0;     /* the machine has no AGA to give back */
+    if (always) on = 1;
     if (on && !a->pf.ecs_mode) {
         memcpy(a->color_aga, a->color, sizeof a->color_aga);
         aga_ecs_forget_signs(a);               /* što je AGA chip vidio nije znak */
     }
     a->pf.ecs_mode = !!on;
-    a->pf.ecs_forced = 0;
+    a->pf.ecs_forced = always;
 }
 /* Korisnikov "always ECS" (agaboot ECSGAMES ON): ECS kojeg se ecs_says_aga
    nikad ne odriče */
 void aga_set_ecs_forced(aga_t *a, int on)
 {
     aga_set_ecs(a, on);
-    a->pf.ecs_forced = !!on;
+    a->pf.ecs_forced = !!on || a->cfg.machine;
 }
 int  aga_get_ecs(const aga_t *a)   { return a->pf.ecs_mode; }
 unsigned aga_ecs_signs(const aga_t *a)
@@ -491,6 +493,7 @@ void pf_write(aga_t *a, uint32_t reg, uint16_t v, int hpos)
     /* crtanje retka prima promjenu kao što bi i ECS Denise: njegov
        početak koristi pf_con3/pf_con4, pa mora i promjena usred retka */
     case BPLCON3:
+        if (a->cfg.machine == 2) return;
         if (p->ecs_mode && !(v & BPLCON3_LOCT)) {  /* čak i prepisan kako je bio: početak 24-bitnog para */
             p->loct_clear_seen = 1;
             p->loct_clear_when = pf_now(a);
@@ -528,6 +531,7 @@ void pf_write(aga_t *a, uint32_t reg, uint16_t v, int hpos)
         aga_record_change(a, DIWSTOP, v);
         break;
     case DIWHIGH:
+        if (a->cfg.machine == 2) return;         /* OCS */
         p->diwhigh = v; p->diwhigh_written = 1; calcdiw(p, aga_short_line(a));
         pf_vdiw_now(a);
         aga_record_change(a, DIWHIGH, v);
@@ -541,6 +545,7 @@ void pf_write(aga_t *a, uint32_t reg, uint16_t v, int hpos)
         p->ddfstop = v & 0xFE; calcdiw(p, aga_short_line(a));
         break;
     case FMODE:
+        if (a->cfg.machine) return;              /* AGA's own */
         pf_sync(a, hpos);
         if (v & 0xC00F) {                        /* širina fetcha/spritea, BSCAN2, SSCAN2 */
             p->aga_fetch_seen = 1;

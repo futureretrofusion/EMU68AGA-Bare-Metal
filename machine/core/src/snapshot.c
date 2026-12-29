@@ -83,7 +83,7 @@ void aga_load_registers(aga_t *a, const uint16_t *regs)
  */
 #include <stddef.h>
 #define FRF_STATE_MAGIC 0x46525331u /* FRS1 */
-#define FRF_STATE_VERSION 0x00031501u
+#define FRF_STATE_VERSION 0x00031502u
 struct frf_state_header {
     uint32_t magic, version, payload_bytes, chipmask, checksum, layout;
 };
@@ -96,6 +96,10 @@ static const struct frf_state_span frf_keep[] = {
     FRF_KEEP(log), FRF_KEEP(log_user), FRF_KEEP(beam_word),
     FRF_KEEP(fb), FRF_KEEP(fb_external), FRF_KEEP(fb_count),
     FRF_KEEP(fb_store), FRF_KEEP(fb_cur), FRF_KEEP(fb_done),
+    /* which of the live pages is drawn and shown goes on as it is */
+    FRF_KEEP(weave_now), FRF_KEEP(weave_fill), FRF_KEEP(weave_row),
+    FRF_KEEP(weave_done), FRF_KEEP(weave_done_row),
+    FRF_KEEP(skip_req), FRF_KEEP(frame_skip), FRF_KEEP(skip_run),
     FRF_KEEP(dsk),
 #ifdef AGA_TRACE
     FRF_KEEP(trace), FRF_KEEP(trace_cur), FRF_KEEP(trace_done),
@@ -178,26 +182,4 @@ int aga_state_load(aga_t *a,const void *src,size_t bytes)
 uint16_t aga_state_intena(const aga_t *a)
 {
     return a ? a->intena : 0;
-}
-
-/* The live HVS port preserves external page ownership. Do not rewind an
- * interlaced image or unfinished wall-timed blit until those have their
- * own host-side state. The normal core serializer still supports them. */
-int aga_state_live_ready(const aga_t *a)
-{
-    return a&&a->cfg.render&&!a->weave_now&&!a->weave_done&&!a->frame_skip&&
-           !aga_blit_pending((aga_t*)a);
-}
-int aga_state_live_compatible(const aga_t *a,const void *src,size_t bytes)
-{
-    if(!aga_state_live_ready(a)||!aga_state_validate(a,src,bytes))return 0;
-    const uint8_t *p=(const uint8_t*)src+sizeof(struct frf_state_header);
-    int now,done,skip,render;
-    uint32_t irq;
-    memcpy(&now,p+offsetof(struct aga,weave_now),sizeof now);
-    memcpy(&done,p+offsetof(struct aga,weave_done),sizeof done);
-    memcpy(&skip,p+offsetof(struct aga,frame_skip),sizeof skip);
-    memcpy(&render,p+offsetof(struct aga,cfg)+offsetof(aga_config_t,render),sizeof render);
-    memcpy(&irq,p+offsetof(struct aga,blt)+offsetof(blitter_t,irq_cck),sizeof irq);
-    return !now&&!done&&!skip&&render&&!irq;
 }

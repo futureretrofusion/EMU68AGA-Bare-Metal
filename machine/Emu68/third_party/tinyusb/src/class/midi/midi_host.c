@@ -416,6 +416,11 @@ uint32_t tuh_midi_packet_read_n(uint8_t idx, uint8_t* buffer, uint32_t bufsize) 
   return tu_edpt_stream_read(&p_midi->ep_stream.rx, buffer, count4);
 }
 
+uint32_t tuh_midi_packet_write_room(uint8_t idx) {
+  TU_VERIFY(idx < CFG_TUH_MIDI, 0);
+  return tu_edpt_stream_write_available(&_midi_host[idx].ep_stream.tx);
+}
+
 uint32_t tuh_midi_packet_write_n(uint8_t idx, const uint8_t* buffer, uint32_t bufsize) {
   TU_VERIFY(idx < CFG_TUH_MIDI && buffer && bufsize > 0, 0);
   midih_interface_t *p_midi = &_midi_host[idx];

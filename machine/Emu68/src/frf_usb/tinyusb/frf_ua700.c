@@ -22,6 +22,9 @@ static volatile uint32_t diag_rx_arm,diag_rx_complete,diag_rx_bytes,diag_rx_bad;
 static volatile uint32_t diag_last_result,diag_set_calls,diag_set_failed;
 
 CFG_TUH_MEM_SECTION CFG_TUH_MEM_ALIGN static uint8_t rx_usb[64];
+CFG_TUH_MEM_SECTION CFG_TUH_MEM_ALIGN static uint8_t tx_usb[64];
+static uint8_t tx_fill;
+extern void frf_midi_from_usb(const uint8_t packet[4]);
 static bool ua_match(uint8_t addr) {
     uint16_t vid=0,pid=0;
     return tuh_vid_pid_get(addr,&vid,&pid) && vid==0x0582u && pid==0x002bu;
@@ -154,7 +157,9 @@ bool frf_ua_set_config(uint8_t addr,uint8_t itf){
     return true;
 }
 bool frf_ua_xfer(uint8_t addr,uint8_t ep,xfer_result_t result,uint32_t len){
-    if(addr!=dev_addr || ep!=ep_in)return false;
+    if(addr!=dev_addr)return false;
+    if(ep==ep_out)return true;                       /* MIDI out sent */
+    if(ep!=ep_in)return false;
     diag_last_result=(uint32_t)result;
     if(result==XFER_RESULT_SUCCESS){
         diag_rx_complete++;
@@ -172,6 +177,7 @@ bool frf_ua_xfer(uint8_t addr,uint8_t ep,xfer_result_t result,uint32_t len){
                 else if(cable==1u)cable1_packets++;
                 else other_packets++;
                 last_packet=raw;
+                frf_midi_from_usb(pkt->b);
             }
             wr_seq++;rx_packets++;
         }
@@ -180,7 +186,19 @@ bool frf_ua_xfer(uint8_t addr,uint8_t ep,xfer_result_t result,uint32_t len){
     return true;
 }
 void frf_ua_close(uint8_t addr){
-    if(addr==dev_addr){midi_ready=false;dev_addr=0;ep_in=ep_out=0;}
+    if(addr==dev_addr){tx_fill=0;midi_ready=false;dev_addr=0;ep_in=ep_out=0;}
+}
+int frf_ua700_midi_out_ready(void)
+{
+    if(!midi_ready || !dev_addr || !ep_out)return -1;
+    return tx_fill+4u<=sizeof tx_usb && !usbh_edpt_busy(dev_addr,ep_out);
+}
+void frf_ua700_midi_out(const uint8_t pkt[4]) { for(unsigned i=0;i<4u;i++)tx_usb[tx_fill++]=pkt[i]; }
+void frf_ua700_midi_out_flush(void)
+{
+    if(tx_fill && midi_ready && !usbh_edpt_busy(dev_addr,ep_out)) {
+        (void)usbh_edpt_xfer(dev_addr,ep_out,tx_usb,tx_fill); tx_fill=0;
+    }
 }
 int frf_ua700_midi_pop(uint8_t out[4]){
     if(rd_seq==wr_seq)return 0;
@@ -202,6 +220,7 @@ void frf_ua700_generic_unmount(uint8_t daddr)
 }
 void frf_ua700_generic_receive(const uint8_t packet[4])
 {
+    frf_midi_from_usb(packet);
     if(wr_seq-rd_seq>=MIDI_RING) {rx_overruns++;return;}
     ua_packet_t *pkt=&midi_ring[wr_seq & (MIDI_RING-1u)];
     pkt->b[0]=packet[0]; pkt->b[1]=packet[1];

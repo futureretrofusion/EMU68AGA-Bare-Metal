@@ -14,7 +14,7 @@ extern void frf_smsc95xx_probe_snapshot(uint32_t out[4]);
 static unsigned vidpid=0x0424ec00u,control_sent,finished,events;
 void kprintf(const char *fmt,...){(void)fmt;}
 void frf_post_native_usb_device_event(uint32_t a,uint32_t v,uint32_t info,uint32_t category)
-{assert(a==4 && v==0x0424ec00u && category==4 && info);++events;}
+{assert(a==4 && (v==0x0424ec00u || v==0x04247800u) && category==4 && info);++events;}
 bool tuh_vid_pid_get(uint8_t a,uint16_t *v,uint16_t *p)
 {assert(a==4); *v=(uint16_t)(vidpid>>16);*p=(uint16_t)vidpid;return true;}
 void usbh_driver_set_config_complete(uint8_t a,uint8_t i)
@@ -44,6 +44,8 @@ int main(void)
     };
     uint32_t d[4]={0};
     assert(frf_lan95_probe_driver.init());
+    assert(!frf_lan95_probe_driver.open(0,4,0,0));
+    assert(!frf_lan95_probe_driver.open(0,4,(tusb_desc_interface_t*)desc,2));
     vidpid=0x24040078u;
     assert(!frf_lan95_probe_driver.open(0,4,(tusb_desc_interface_t*)desc,sizeof desc));
     assert(!control_sent && !events);
@@ -58,6 +60,11 @@ int main(void)
     frf_lan95_probe_driver.close(4);
     frf_smsc95xx_probe_snapshot(d);
     assert(d[0]==0 && d[1]==0);
-    puts("PASS: Pi3B LAN9514 exact VID:PID match, ID_REV LE read, class complete, safe detach");
+    vidpid=0x04247800u;
+    assert(frf_lan95_probe_driver.open(0,4,(tusb_desc_interface_t*)desc,sizeof desc)==sizeof desc);
+    assert(frf_lan95_probe_driver.set_config(4,0));
+    assert(control_sent==2 && finished==2 && events==2);
+    frf_lan95_probe_driver.close(4);
+    puts("PASS: Pi3B LAN9514 and Pi3B+ LAN7515 identification; Pi3B LAN9514 exact VID:PID match, ID_REV LE read, class complete, safe detach");
     return 0;
 }

@@ -1,0 +1,21 @@
+Emu68 26.0 merge (28 Dec 2026)
+==============================
+Base:   michalsc/Emu68 v1.1.0-beta.1 (0ba3a89)
+Merged: michalsc/Emu68 v26.0 (3428f78, 27 Dec 2026), 571 commits
+Ours:   Pi 3 RC41
+
+From 26.0: 68k instruction translation, condition codes, effective addresses, FPU, exceptions,
+interpreter, PowerPC, tlsf, address space allocator, shared globals, header split, resident
+libraries of the ROM board (68040.library, cma.resource, arm-intc.library), overlays.
+Ours stays: start.c, mmu.c, start_rpi64*.c, vectors.c (chipset emulation instead of a PiStorm bus),
+main loop (pause, save states, soft reset, speed limit), cmdline.txt options, moving exits and lazy
+flags of the JIT, external libraries.
+Taken into vectors.c by hand: FPU registers 16-31 in trapped accesses, FLDD pre-index, LDPSW, LDXR decoding.
+Left out: PiStorm32/16 and Pi 5 parts are in the tree but not built for this target.
+
+PowerPC trial (branch wip/pi3-ppc-trial-20261228)
+- src/boards/powerpc.library.h: 18 bytes changed in the delayed starter (waits for dos.library to be ready); see the note in the file.
+- src/boards/powerpc.library.h: 26 bytes in FreeVec32(): NULL is left alone (alert 0100000F from picture.datatype).
+- -mearly-ra=none: GCC 14 and later otherwise use v19-v26 although they are -ffixed.
+- The CIAs' interrupt lines are level-driven into INTREQ (PORTS, EXTER come back while the CIA still asks).
+- JITCTRL bit 1 (JCC_INTERPRETER) works as in 26.0: interpreter while the instruction cache is off.

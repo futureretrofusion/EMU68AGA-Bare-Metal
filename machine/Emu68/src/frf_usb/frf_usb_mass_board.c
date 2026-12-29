@@ -31,7 +31,10 @@ static const uint16_t um_rom[32] = {
 
 static void frf_um_board_map(struct ExpansionBoard *board)
 {
-    void *mem=tlsf_malloc_aligned(tlsf,FRF_UM_BOARD_BYTES,FRF_UM_BOARD_BYTES);
+    static void *kept;                          /* the same one after a reset */
+    void *mem=kept?kept:tlsf_malloc_aligned(tlsf,FRF_UM_BOARD_BYTES,FRF_UM_BOARD_BYTES);
+    kept=mem;
+    __atomic_store_n(&frf_um_host,(volatile struct frf_um_shared*)0,__ATOMIC_RELEASE);
     if (!mem) {
         kprintf("[USBMASS] No memory for virtual board\n");
         return;

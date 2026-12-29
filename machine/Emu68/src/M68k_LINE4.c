@@ -12,8 +12,89 @@
 #include "RegisterAllocator.h"
 #include "cache.h"
 #include "tlsf.h"
+#include "globals.h"
 
 extern uint32_t insn_count;
+
+uint32_t EMIT_CLR_B_REG(struct TranslatorContext *ctx, uint16_t opcode)
+{
+    uint8_t update_mask = M68K_GetSRMask(ctx->tc_M68kCodePtr - 1);
+
+    uint8_t dn = RA_MapM68kRegister(ctx, opcode & 7);
+    RA_SetDirtyM68kRegister(ctx, opcode & 7);
+    EMIT(ctx, bic_immed(dn, dn, 8, 0));
+
+    EMIT_AdvancePC(ctx, 2);
+
+    if (update_mask)
+    {
+        uint8_t cc = RA_ModifyCC(ctx);
+        if (update_mask & ~SR_Z)
+        {
+            uint8_t alt_flags = update_mask;
+            if ((alt_flags & 3) != 0 && (alt_flags & 3) < 3)
+                alt_flags ^= 3;
+            EMIT_ClearFlags(ctx, cc, alt_flags);
+        }
+        if (update_mask & SR_Z)
+            EMIT_SetFlags(ctx, cc, SR_Z);
+    }
+
+    return 1;
+}
+
+uint32_t EMIT_CLR_W_REG(struct TranslatorContext *ctx, uint16_t opcode)
+{
+    uint8_t update_mask = M68K_GetSRMask(ctx->tc_M68kCodePtr - 1);
+
+    uint8_t dn = RA_MapM68kRegister(ctx, opcode & 7);
+    RA_SetDirtyM68kRegister(ctx, opcode & 7);
+    EMIT(ctx, bic_immed(dn, dn, 16, 0));
+
+    EMIT_AdvancePC(ctx, 2);
+
+    if (update_mask)
+    {
+        uint8_t cc = RA_ModifyCC(ctx);
+        if (update_mask & ~SR_Z)
+        {
+            uint8_t alt_flags = update_mask;
+            if ((alt_flags & 3) != 0 && (alt_flags & 3) < 3)
+                alt_flags ^= 3;
+            EMIT_ClearFlags(ctx, cc, alt_flags);
+        }
+        if (update_mask & SR_Z)
+            EMIT_SetFlags(ctx, cc, SR_Z);
+    }
+
+    return 1;
+}
+
+uint32_t EMIT_CLR_L_REG(struct TranslatorContext *ctx, uint16_t opcode)
+{
+    uint8_t update_mask = M68K_GetSRMask(ctx->tc_M68kCodePtr - 1);
+
+    uint8_t dn = RA_MapM68kRegisterForWrite(ctx, opcode & 7);
+    EMIT(ctx, mov_reg(dn, WZR));
+
+    EMIT_AdvancePC(ctx, 2);
+
+    if (update_mask)
+    {
+        uint8_t cc = RA_ModifyCC(ctx);
+        if (update_mask & ~SR_Z)
+        {
+            uint8_t alt_flags = update_mask;
+            if ((alt_flags & 3) != 0 && (alt_flags & 3) < 3)
+                alt_flags ^= 3;
+            EMIT_ClearFlags(ctx, cc, alt_flags);
+        }
+        if (update_mask & SR_Z)
+            EMIT_SetFlags(ctx, cc, SR_Z);
+    }
+
+    return 1;
+}
 
 uint32_t EMIT_CLR(struct TranslatorContext *ctx, uint16_t opcode)
 {
@@ -77,6 +158,42 @@ uint32_t EMIT_CLR(struct TranslatorContext *ctx, uint16_t opcode)
     }
 
     return 1;
+}
+
+uint32_t INTERPRET_CLR_B_REG(uint16_t opcode, struct M68KState *state)
+{
+    uint8_t dn = opcode & 7;
+
+    state->D[dn].u8[3] = 0;
+    state->SR &= ~(SR_N | SR_Z | SR_V | SR_C);
+    state->SR |= SR_Z;
+    state->PC += 2;
+    
+    return state->PC;
+}
+
+uint32_t INTERPRET_CLR_W_REG(uint16_t opcode, struct M68KState *state)
+{
+    uint8_t dn = opcode & 7;
+
+    state->D[dn].u16[1] = 0;
+    state->SR &= ~(SR_N | SR_Z | SR_V | SR_C);
+    state->SR |= SR_Z;
+    state->PC += 2;
+    
+    return state->PC;
+}
+
+uint32_t INTERPRET_CLR_L_REG(uint16_t opcode, struct M68KState *state)
+{
+    uint8_t dn = opcode & 7;
+
+    state->D[dn].u32 = 0;
+    state->SR &= ~(SR_N | SR_Z | SR_V | SR_C);
+    state->SR |= SR_Z;
+    state->PC += 2;
+    
+    return state->PC;
 }
 
 uint32_t EMIT_NOT(struct TranslatorContext *ctx, uint16_t opcode)
@@ -475,7 +592,8 @@ uint32_t EMIT_NEGX(struct TranslatorContext *ctx, uint16_t opcode)
             break;
     }
 
-    uint8_t cc = RA_GetCC(ctx);
+    /* X, V i C idu ravno u SR kopiju ispod, trebali N ili Z ili ne */
+    uint8_t cc = (update_mask & SR_XVC) ? RA_ModifyCC(ctx) : RA_GetCC(ctx);
     if (size == 4) {
         uint8_t tmp = RA_AllocARMRegister(ctx);
 
@@ -926,6 +1044,10 @@ uint32_t EMIT_TST(struct TranslatorContext *ctx, uint16_t opcode)
     EMIT_AdvancePC(ctx, 2 * (ext_count + 1));
     ctx->tc_M68kCodePtr += ext_count;
 
+    /* Flagovi ostaju u NZCV za granu koja slijedi */
+    if (M68K_LazyCC(ctx, LAZY_TST, update_mask))
+        return 1;
+
     if (update_mask)
     {
         uint8_t cc = RA_ModifyCC(ctx);
@@ -1146,6 +1268,10 @@ static uint32_t EMIT_MOVEtoSR(struct TranslatorContext *ctx, uint16_t opcode)
     EMIT(ctx, 
         and_reg(cc, changed, src, LSL, 0),
         eor_reg(changed, orig, cc, LSL, 0),
+
+        /* If trace bits changed, break JIT loop by clearing x12 register */
+        ands_immed(31, changed, 2, 32 - SRB_T0),
+        csel64(12, 12, 31, A64_CC_EQ),
 
         /* If neither S nor M changed, go further */
         ands_immed(31, changed, 2, 32 - SRB_M),
@@ -1412,8 +1538,11 @@ static uint32_t EMIT_BKPT(struct TranslatorContext *ctx, uint16_t opcode)
 {
     (void)opcode;
 
-    /* Breakpoint generates illegal exception, but also advances PC */
-    EMIT_AdvancePC(ctx, 2);
+    /*
+        With no debugger answering the breakpoint cycle, BKPT takes the illegal
+        instruction exception. That is a fault: the stacked PC is the address of
+        the BKPT itself, exactly as for ILLEGAL, so the PC is not advanced here.
+    */
     EMIT_FlushPC(ctx);
     EMIT_Exception(ctx, VECTOR_ILLEGAL_INSTRUCTION, 0);
     EMIT(ctx, INSN_TO_LE(0xffffffff));
@@ -1509,7 +1638,8 @@ static uint32_t EMIT_RESET(struct TranslatorContext *ctx, uint16_t opcode)
         EMIT(ctx, ldp64(31, i, i+1, i*8));
     EMIT(ctx, 
         ldr64_offset(31, 30, 240),
-        ldp64_postindex(31, 0, 1, 256)
+        ldp64_postindex(31, 0, 1, 256),
+        mov_immed_u16(12, 0, 0)
     );
 
 #endif
@@ -1573,7 +1703,13 @@ static uint32_t EMIT_STOP(struct TranslatorContext *ctx, uint16_t opcode)
         mov_immed_u16(cc, new_sr, 0),
         eor_reg(changed, orig, cc, LSL, 0),
 
-        /* Perform eventual stack switch */
+        /* If trace bits changed, break JIT loop by clearing x12 register */
+        ands_immed(31, changed, 2, 32 - SRB_T0),
+        csel64(12, 12, 31, A64_CC_EQ),
+
+        /* If trace bits changed, break JIT loop by clearing x12 register (upstream) */
+        ands_immed(31, changed, 2, 32 - SRB_T0),
+        csel64(12, 12, 31, A64_CC_EQ),
 
         /* If neither S nor M changed, go further */
         ands_immed(31, changed, 2, 32 - SRB_M),
@@ -1606,12 +1742,16 @@ static uint32_t EMIT_STOP(struct TranslatorContext *ctx, uint16_t opcode)
         msr_imm(3, 6, 7)  // Mask interrupts
     );
 
+    uint8_t timereg = RA_AllocARMRegister(ctx);
+    uint8_t tmpreg = RA_AllocARMRegister(ctx);
+    uint8_t ctxReg = RA_GetCTX(ctx);
+
+    EMIT(ctx, mrs(timereg, sys_CNTPCT_EL0));
+
 #ifndef PISTORM_ANY_MODEL
     /* Non pistorm machines wait for interrupt only */
     EMIT(ctx, wfi());
 #else
-    uint8_t tmpreg = RA_AllocARMRegister(ctx);
-    uint8_t ctxReg = RA_GetCTX(ctx);
     uint32_t *start, *end;
 
     // Don't wait for event if IRQ is already pending
@@ -1629,9 +1769,18 @@ static uint32_t EMIT_STOP(struct TranslatorContext *ctx, uint16_t opcode)
     );
     end = ctx->tc_CodePtr;
     EMIT(ctx, cbz_64(tmpreg, start - end));
+#endif
+
+    EMIT(ctx, 
+        mrs(tmpreg, sys_CNTPCT_EL0),
+        sub64_reg(timereg, tmpreg, timereg, LSL, 0),
+        ldr64_offset(ctxReg, tmpreg, __builtin_offsetof(struct M68KState, IDLE_TIME)),
+        add64_reg(timereg, timereg, tmpreg, LSL, 0),
+        str64_offset(ctxReg, timereg, __builtin_offsetof(struct M68KState, IDLE_TIME))
+    );
 
     RA_FreeARMRegister(ctx, tmpreg);
-#endif
+    RA_FreeARMRegister(ctx, timereg);
 
     *tmpptr = b(ctx->tc_CodePtr - tmpptr);
 
@@ -1717,7 +1866,15 @@ static uint32_t EMIT_RTE(struct TranslatorContext *ctx, uint16_t opcode)
         eor_reg(changed, changed, cc, LSL, 0),
         eor_reg(cc, changed, cc, LSL, 0),
 
+        /* If trace bits changed, break JIT loop by clearing x12 register */
+        ands_immed(31, changed, 2, 32 - SRB_T0),
+        csel64(12, 12, 31, A64_CC_EQ),
+
         /* Now since stack is cleaned up, perform eventual stack switch */
+        /* If trace bits changed, break JIT loop by clearing x12 register (upstream) */
+        ands_immed(31, changed, 2, 32 - SRB_T0),
+        csel64(12, 12, 31, A64_CC_EQ),
+
         /* If neither S nor M changed, go further */
         ands_immed(31, changed, 2, 32 - SRB_M),
         b_cc(A64_CC_EQ, 12),
@@ -1759,6 +1916,30 @@ static uint32_t EMIT_RTE(struct TranslatorContext *ctx, uint16_t opcode)
     return 1;
 }
 
+/* Kako završava unit koji stane na JMP ili JSR; ext pokazuje iza opcodea */
+static void jump_exit(uint16_t opcode, uint16_t *ext)
+{
+    const uint32_t at = (uint32_t)(uintptr_t)ext;
+
+    unit_exit_kind = UNIT_EXIT_KNOWN;
+
+    switch (opcode & 0x3f)
+    {
+        case 0x38:
+            unit_exit_target = (uint16_t *)(uintptr_t)(uint32_t)(int32_t)(int16_t)cache_read_16(ICACHE, at);
+            break;
+        case 0x39:
+            unit_exit_target = (uint16_t *)(uintptr_t)cache_read_32(ICACHE, at);
+            break;
+        case 0x3a:
+            unit_exit_target = (uint16_t *)(uintptr_t)(uint32_t)(at + (int16_t)cache_read_16(ICACHE, at));
+            break;
+        default:
+            unit_exit_kind = UNIT_EXIT_MOVING;
+            break;
+    }
+}
+
 static uint32_t EMIT_RTD(struct TranslatorContext *ctx, uint16_t opcode)
 {
     (void)opcode;
@@ -1798,6 +1979,7 @@ static uint32_t EMIT_RTD(struct TranslatorContext *ctx, uint16_t opcode)
     EMIT_ResetOffsetPC(ctx);
     EMIT(ctx, mov_reg(REG_PC, tmp2));
     RA_SetDirtyM68kRegister(ctx, 15);
+    unit_exit_kind = UNIT_EXIT_MOVING;
     EMIT(ctx, INSN_TO_LE(0xffffffff));
     RA_FreeARMRegister(ctx, tmp);
     RA_FreeARMRegister(ctx, tmp2);
@@ -1848,7 +2030,10 @@ static uint32_t EMIT_RTS(struct TranslatorContext *ctx, uint16_t opcode)
         );
     }
     else
+    {
+        unit_exit_kind = UNIT_EXIT_MOVING;
         EMIT(ctx, INSN_TO_LE(0xffffffff));
+    }
 
     return 1;
 }
@@ -1920,10 +2105,6 @@ static uint32_t EMIT_MOVEC(struct TranslatorContext *ctx, uint16_t opcode)
     uint8_t sp = 0xff;
     uint32_t *tmpptr;
     int illegal = 0;
-    extern uint32_t debug_range_min;
-    extern uint32_t debug_range_max;
-    extern int disasm;
-    extern int debug;
     union {
         uint16_t u16[4];
         uint64_t u64;
@@ -1968,6 +2149,7 @@ static uint32_t EMIT_MOVEC(struct TranslatorContext *ctx, uint16_t opcode)
                 tmp = RA_AllocARMRegister(ctx);
                 uint32_t mask = number_to_mask(0x80008000);
                 EMIT(ctx, 
+                    mov_reg(12, XZR), // <-- reset x12 so that the JIT loop breaks
                     and_immed(tmp, reg, (mask >> 16) & 0x3f, mask & 0x3f),
                     mov_reg_to_simd(REG_CACR, tmp)
                 );
@@ -2027,12 +2209,19 @@ static uint32_t EMIT_MOVEC(struct TranslatorContext *ctx, uint16_t opcode)
                 break;
             case 0x0eb: /* JITCTRL - JIT control register */
                 EMIT(ctx, str_offset(ctxreg, reg, __builtin_offsetof(struct M68KState, JIT_CONTROL)));
+#ifdef FRF_VIRTUAL_AGA
+                tmp = RA_AllocARMRegister(ctx);     /* the main loop looks at the bus speed */
+                EMIT(ctx,
+                    mov_immed_u16(tmp, 1, 0),
+                    strb_offset(ctxreg, tmp, __builtin_offsetof(struct M68KState, INTF.SNAP)));
+                RA_FreeARMRegister(ctx, tmp);
+#endif
                 break;
             case 0x0ed: /* DBGCTRL */
             {
                 uint8_t tmp2 = RA_AllocARMRegister(ctx);
                 tmp = RA_AllocARMRegister(ctx);
-                u.u64 = (uintptr_t)&debug;
+                u.u64 = (uintptr_t)&globals.debug;
                 EMIT(ctx, 
                     mov64_immed_u16(tmp, u.u16[3], 0),
                     movk64_immed_u16(tmp, u.u16[2], 1),
@@ -2041,24 +2230,24 @@ static uint32_t EMIT_MOVEC(struct TranslatorContext *ctx, uint16_t opcode)
                     ubfx(tmp2, reg, 0, 2),
                     str_offset(tmp, tmp2, 0)
                 );
-                if (_abs((intptr_t)&debug - (intptr_t)&disasm) < 255)
+                if (_abs((intptr_t)&globals.debug - (intptr_t)&globals.disasm) < 255)
                 {
-                    int delta = (uintptr_t)&disasm - (uintptr_t)&debug;
+                    intptr_t delta = (uintptr_t)&globals.disasm - (uintptr_t)&globals.debug;
                     EMIT(ctx, 
                         ubfx(tmp2, reg, 2, 1),
-                        stur_offset(tmp, tmp2, delta)
+                        sturb_offset(tmp, tmp2, delta)
                     );
                 }
                 else
                 {
-                    u.u64 = (uintptr_t)&disasm;
+                    u.u64 = (uintptr_t)&globals.disasm;
                     EMIT(ctx, 
                         mov64_immed_u16(tmp, u.u16[3], 0),
                         movk64_immed_u16(tmp, u.u16[2], 1),
                         movk64_immed_u16(tmp, u.u16[1], 2),
                         movk64_immed_u16(tmp, u.u16[0], 3),
                         ubfx(tmp2, reg, 2, 1),
-                        str_offset(tmp, tmp2, 0)
+                        strb_offset(tmp, tmp2, 0)
                     );
                 }
                 RA_FreeARMRegister(ctx, tmp);
@@ -2067,7 +2256,7 @@ static uint32_t EMIT_MOVEC(struct TranslatorContext *ctx, uint16_t opcode)
             }
             case 0x0ee: /* DBGADDRLO */
                 tmp = RA_AllocARMRegister(ctx);
-                u.u64 = (uintptr_t)&debug_range_min;
+                u.u64 = (uintptr_t)&globals.debug_range_min;
                 EMIT(ctx, 
                     mov64_immed_u16(tmp, u.u16[3], 0),
                     movk64_immed_u16(tmp, u.u16[2], 1),
@@ -2079,7 +2268,7 @@ static uint32_t EMIT_MOVEC(struct TranslatorContext *ctx, uint16_t opcode)
                 break;
             case 0x0ef: /* DBGADDRHI */
                 tmp = RA_AllocARMRegister(ctx);
-                u.u64 = (uintptr_t)&debug_range_max;
+                u.u64 = (uintptr_t)&globals.debug_range_max;
                 EMIT(ctx, 
                     mov64_immed_u16(tmp, u.u16[3], 0),
                     movk64_immed_u16(tmp, u.u16[2], 1),
@@ -2093,10 +2282,11 @@ static uint32_t EMIT_MOVEC(struct TranslatorContext *ctx, uint16_t opcode)
                 tmp = RA_AllocARMRegister(ctx);
                 tmp2 = RA_AllocARMRegister(ctx);
                 EMIT(ctx,
-                    tbz(reg, 31, 5),
+                    tbz(reg, 31, 6),
                         ldr64_offset(ctxreg, tmp, __builtin_offsetof(struct M68KState, PPC_EE_FLAG)),
                         mov_immed_u16(tmp2, 255, 0),
                         strb_offset(tmp, tmp2, 0),
+                        dsb_ishst(),
                         sev(),
                     tbz(reg, 30, 2),
                         strb_offset(ctxreg, WZR, __builtin_offsetof(struct M68KState, INTF.PPC)),
@@ -2105,6 +2295,11 @@ static uint32_t EMIT_MOVEC(struct TranslatorContext *ctx, uint16_t opcode)
                     ands_immed(tmp, reg, 29, 0),
                     str_offset(ctxreg, tmp, __builtin_offsetof(struct M68KState, JIT_CONTROL2))
                 );
+#ifdef FRF_VIRTUAL_AGA
+                EMIT(ctx,
+                    mov_immed_u16(tmp2, 1, 0),
+                    strb_offset(ctxreg, tmp2, __builtin_offsetof(struct M68KState, INTF.SNAP)));
+#endif
                 RA_FreeARMRegister(ctx, tmp2);
                 RA_FreeARMRegister(ctx, tmp);
                 break;
@@ -2236,6 +2431,22 @@ static uint32_t EMIT_MOVEC(struct TranslatorContext *ctx, uint16_t opcode)
                 );
                 RA_FreeARMRegister(ctx, tmp);
                 break;
+            case 0x1e1: /* IDLELO - lower 32 bits of the idle time */
+                tmp = RA_AllocARMRegister(ctx);
+                EMIT(ctx, 
+                    ldr64_offset(ctxreg, tmp, __builtin_offsetof(struct M68KState, IDLE_TIME)),
+                    mov_reg(reg, tmp)
+                );
+                RA_FreeARMRegister(ctx, tmp);
+                break;
+            case 0x1e2: /* IDLEHI - higher 32 bits of the idle time */
+                tmp = RA_AllocARMRegister(ctx);
+                EMIT(ctx, 
+                    ldr64_offset(ctxreg, tmp, __builtin_offsetof(struct M68KState, IDLE_TIME)),
+                    lsr64(reg, tmp, 32)
+                );
+                RA_FreeARMRegister(ctx, tmp);
+                break;
             case 0x0e3: /* INSNCNTLO - lower 32 bits of m68k instruction counter */
                 tmp = RA_AllocARMRegister(ctx);
                 EMIT(ctx, 
@@ -2296,7 +2507,7 @@ static uint32_t EMIT_MOVEC(struct TranslatorContext *ctx, uint16_t opcode)
             {
                 uint8_t tmp2 = RA_AllocARMRegister(ctx);
                 tmp = RA_AllocARMRegister(ctx);
-                u.u64 = (uintptr_t)&debug;
+                u.u64 = (uintptr_t)&globals.debug;
                 EMIT(ctx, 
                     mov64_immed_u16(tmp, u.u16[3], 0),
                     movk64_immed_u16(tmp, u.u16[2], 1),
@@ -2307,20 +2518,20 @@ static uint32_t EMIT_MOVEC(struct TranslatorContext *ctx, uint16_t opcode)
                     ubfx(reg, tmp2, 0, 2)
                 );
 
-                if (_abs((intptr_t)&debug - (intptr_t)&disasm) < 255)
+                if (_abs((intptr_t)&globals.debug - (intptr_t)&globals.disasm) < 255)
                 {
-                    int delta = (uintptr_t)&disasm - (uintptr_t)&debug;
-                    EMIT(ctx, ldur_offset(tmp, tmp2, delta));
+                    intptr_t delta = (uintptr_t)&globals.disasm - (uintptr_t)&globals.debug;
+                    EMIT(ctx, ldurb_offset(tmp, tmp2, delta));
                 }
                 else
                 {
-                    u.u64 = (uintptr_t)&disasm;
+                    u.u64 = (uintptr_t)&globals.disasm;
                     EMIT(ctx, 
                         mov64_immed_u16(tmp, u.u16[3], 0),
                         movk64_immed_u16(tmp, u.u16[2], 1),
                         movk64_immed_u16(tmp, u.u16[1], 2),
                         movk64_immed_u16(tmp, u.u16[0], 3),
-                        ldr_offset(tmp, tmp2, 0)
+                        ldrb_offset(tmp, tmp2, 0)
                     );
                 }
                 EMIT(ctx, 
@@ -2334,7 +2545,7 @@ static uint32_t EMIT_MOVEC(struct TranslatorContext *ctx, uint16_t opcode)
             }
             case 0x0ee: /* DBGADDRLO */
                 tmp = RA_AllocARMRegister(ctx);
-                u.u64 = (uintptr_t)&debug_range_min;
+                u.u64 = (uintptr_t)&globals.debug_range_min;
                 EMIT(ctx, 
                     mov64_immed_u16(tmp, u.u16[3], 0),
                     movk64_immed_u16(tmp, u.u16[2], 1),
@@ -2346,7 +2557,7 @@ static uint32_t EMIT_MOVEC(struct TranslatorContext *ctx, uint16_t opcode)
                 break;
             case 0x0ef: /* DBGADDRHI */
                 tmp = RA_AllocARMRegister(ctx);
-                u.u64 = (uintptr_t)&debug_range_max;
+                u.u64 = (uintptr_t)&globals.debug_range_max;
                 EMIT(ctx, 
                     mov64_immed_u16(tmp, u.u16[3], 0),
                     movk64_immed_u16(tmp, u.u16[2], 1),
@@ -2457,6 +2668,7 @@ static uint32_t EMIT_JSR(struct TranslatorContext *ctx, uint16_t opcode)
     RA_SetDirtyM68kRegister(ctx, 15);
     EMIT_ResetOffsetPC(ctx);
     EMIT(ctx, mov_reg(REG_PC, ea));
+    jump_exit(opcode, ctx->tc_M68kCodePtr);
     ctx->tc_M68kCodePtr += ext_words;
     RA_FreeARMRegister(ctx, ea);
     EMIT(ctx, INSN_TO_LE(0xffffffff));
@@ -2472,6 +2684,7 @@ static uint32_t EMIT_JMP(struct TranslatorContext *ctx, uint16_t opcode)
     /* JMP immediate cound be faster... */
     EMIT_LoadFromEffectiveAddress(ctx, 0, &ea, opcode & 0x3f, &ext_words, 0, NULL);
     EMIT_ResetOffsetPC(ctx);
+    jump_exit(opcode, ctx->tc_M68kCodePtr);
     ctx->tc_M68kCodePtr += ext_words;
     RA_FreeARMRegister(ctx, ea);
     EMIT(ctx, INSN_TO_LE(0xffffffff));
@@ -2662,7 +2875,6 @@ static uint32_t EMIT_MOVEM(struct TranslatorContext *ctx, uint16_t opcode)
     uint16_t mask = cache_read_16(ICACHE, (uintptr_t)ctx->tc_M68kCodePtr);
     uint8_t block_size = 0;
     uint8_t ext_words = 0;
-    extern int debug;
     uint32_t *ptr_orig = ctx->tc_CodePtr;
 
     ctx->tc_M68kCodePtr++;
@@ -2964,7 +3176,14 @@ static struct OpcodeDef InsnTable[4096] = {
     [04010 ... 04017] = { EMIT_LINK32, NULL, 0, 0, 3, 0, 0 },
     [07120 ... 07127] = { EMIT_LINK16, NULL, 0, 0, 2, 0, 0 },
 
-    [04100 ... 04107] = { EMIT_SWAP, NULL, 0, SR_NZVC, 1, 0, 0 },
+    [04100]           = { EMIT_SWAP, NULL, 0, SR_NZVC, 1, 0, 0 },
+    [04101]           = { EMIT_SWAP, NULL, 0, SR_NZVC, 1, 0, 0 },
+    [04102]           = { EMIT_SWAP, NULL, 0, SR_NZVC, 1, 0, 0 },
+    [04103]           = { EMIT_SWAP, NULL, 0, SR_NZVC, 1, 0, 0 },
+    [04104]           = { EMIT_SWAP, NULL, 0, SR_NZVC, 1, 0, 0 },
+    [04105]           = { EMIT_SWAP, NULL, 0, SR_NZVC, 1, 0, 0 },
+    [04106]           = { EMIT_SWAP, NULL, 0, SR_NZVC, 1, 0, 0 },
+    [04107]           = { EMIT_SWAP, NULL, 0, SR_NZVC, 1, 0, 0 },
     [0xafc]           = { EMIT_ILLEGAL, NULL, SR_CCR, 0, 1, 0, 0 },
     [0xe40 ... 0xe4f] = { EMIT_TRAP, NULL, SR_CCR, 0, 1, 0, 0 },
     [07130 ... 07137] = { EMIT_UNLK, NULL, 0, 0, 1, 0, 0 },
@@ -2998,9 +3217,9 @@ static struct OpcodeDef InsnTable[4096] = {
     [00150 ... 00171] = { EMIT_NEGX, NULL, SR_XZ, SR_CCR, 1, 1, 2 },
     [00250 ... 00271] = { EMIT_NEGX, NULL, SR_XZ, SR_CCR, 1, 1, 4 },
 
-    [01000 ... 01007] = { EMIT_CLR, NULL, 0, SR_NZVC, 1, 0, 1 },
-    [01100 ... 01107] = { EMIT_CLR, NULL, 0, SR_NZVC, 1, 0, 2 },
-    [01200 ... 01207] = { EMIT_CLR, NULL, 0, SR_NZVC, 1, 0, 4 },
+    [01000 ... 01007] = { EMIT_CLR_B_REG, NULL, 0, SR_NZVC, 1, 0, 1 },
+    [01100 ... 01107] = { EMIT_CLR_W_REG, NULL, 0, SR_NZVC, 1, 0, 2 },
+    [01200 ... 01207] = { EMIT_CLR_L_REG, NULL, 0, SR_NZVC, 1, 0, 4 },
 
     [01020 ... 01047] = { EMIT_CLR, NULL, 0, SR_NZVC, 1, 0, 1 },
     [01120 ... 01147] = { EMIT_CLR, NULL, 0, SR_NZVC, 1, 0, 2 },
@@ -3160,8 +3379,7 @@ uint32_t EMIT_line4(struct TranslatorContext *ctx)
     {
         EMIT_FlushPC(ctx);
 
-        extern int debug_not_implemented;
-        if (debug_not_implemented)
+        if (globals.debug_not_implemented)
         {
             EMIT_InjectDebugString(ctx, "[JIT] opcode %04x at %08x not implemented\n", opcode, ctx->tc_M68kCodePtr - 1);
             EMIT(ctx, 
@@ -3241,8 +3459,8 @@ void check_cacr()
             uint32_t *start;
             uint32_t *end;
             uint32_t *ret = __builtin_return_address(0);
-            start = u->mt_ARMEntryPoint;
-            end = start + u->mt_ARMInsnCnt;
+            start = u->mt_HostEntryPoint;
+            end = start + u->mt_HostInsnCnt;
 
             /* Keep only one entry in cache - the one that flushed it, throw everything else away */
             if (ret >= start && ret < end) {
@@ -3262,6 +3480,8 @@ void check_cacr()
             
         __asm__ volatile("mov "CTX_LAST_PC_ASM", %w0"::"r"(0xffffffff));
 
+        /* Units were removed, all remaining ones and all links between them are not valid anymore */
+        __m68k_state->JIT_EPOCH = JIT_EPOCH_NEXT_UNITS(__m68k_state->JIT_EPOCH);
         LRU_InvalidateAll();
 
         if (keep != NULL)
@@ -3304,8 +3524,10 @@ void do_reset()
         return;
 #endif
 
+#ifndef BCM2712
     struct Size sz = get_display_size();
     init_display(sz, NULL, NULL);
+#endif
 
     ps_send_reset();
 }

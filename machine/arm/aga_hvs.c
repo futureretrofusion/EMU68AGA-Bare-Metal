@@ -1270,6 +1270,12 @@ static uint32_t bl_want[BL_MAX], bl_ctl, bl_n, bl_block;
 static uint8_t  bl_mine[BL_MAX];
 static uint32_t hvs_rebuilds;
 
+static int menu_layer_on;                          /* the menu's own plane, below */
+static uint32_t menu_layer(uint32_t o);
+static int osd_seen;                          /* the open menu got onto the screen; osd_watch() */
+static void menu_layer_update(int rtg);
+static volatile int osd_dirty;
+
 /* Build my display list in the block that is not live: one scaled plane,
    plus the scanlines over it when they are on, and the CRT mask over both. */
 static void build_list(uint32_t block, uintptr_t frame_phys)
@@ -1308,6 +1314,7 @@ static void build_list(uint32_t block, uintptr_t frame_phys)
     dl_wr(block, bl_ctl);
     if (scan_ready()) o = scan_plane(o);
     if (grille_ready()) o = mask_plane(o);
+    if (menu_layer_on) o = menu_layer(o);
     dl_wr(o++, LIST_END);
     hvs_rebuilds++;
 }
@@ -1417,6 +1424,7 @@ static void build_windowed_list(uint32_t block, uint32_t base, uintptr_t frame_p
     dl_wr(plane, CTL_VALID | CTL_WORDS(o - plane) | CTL_ALPHA_EXPAND | CTL_RGB_EXPAND
                | CTL_FORMAT(FMT_RGBA8888) | CTL_PIXEL_ORDER(hvs_gen == 4 ? ORDER_VC4_ARGB_BYTES : ORDER_BGRA));
     for (uint32_t i = first; i < n; i++) dl_wr(o++, dl_rd(base + i));     /* mouse pointer, overlayevi */
+    if (menu_layer_on) o = menu_layer(o);
     dl_wr(o++, LIST_END);
 }
 
@@ -1426,7 +1434,11 @@ static int cur_black;       /* live list = empty one (RGB port only) */
 /* FRF standalone runs native AGA without PiStorm's sandbox flag.
  * OSD input is valid whenever a real native AGA framebuffer is being
  * presented, independent of whether agaboot entered a sandbox. */
+/* the menu may take keys: there is a picture it is drawn on - the Amiga's, or
+   Picasso96's */
 static volatile uint32_t frf_osd_native_video_active;
+/* "RGB lock" in the menu: HDMI keeps to the Amiga's own picture whatever Picasso96 does. Until power-off */
+static volatile int rgb_lock;
 int aga_osd_keyboard_active(void)
 {
     return __atomic_load_n(&frf_osd_native_video_active,__ATOMIC_ACQUIRE)!=0u;
@@ -1442,7 +1454,6 @@ int aga_osd_keyboard_active(void)
    display list for the next HDMI frame boundary. */
 static void ovl_draw(uint32_t *dst);
 static void osd_render(uint32_t *dst, int woven);
-static int osd_enabled(void);
 static void hud_compose(uintptr_t frame_phys)
 {
     if (frame_phys < fb_phys || frame_phys >= fb_phys + 3u * FB_BYTES) return;
@@ -1481,6 +1492,8 @@ static void show_frame(uintptr_t frame_phys, int compose_hud)
             uint32_t active = reg_rd(REG_DISPLACT1);
             if (active != cur_list)
                 return;
+            osd_seen = 1;                      /* a list of mine is on screen: the menu is in it, or in the next */
+            menu_layer_update(0);
 
             /* The current HDMI refresh is now committed to cur_list.  The
                completed render page is still a back buffer; compose the HUD
@@ -1515,6 +1528,8 @@ static void show_frame(uintptr_t frame_phys, int compose_hud)
     if (AGA_PROBES_ON && !cur_list) ptr_probe(saved_list, AGA_D_PTR_IN_LIST);   /* the pointer as it was found */
     if (AGA_PI3_BUILD && AGA_PROBES_ON && !dl_borrowed) dl_map_log("[AGA] dlist@show");
     dl_borrow();            /* before the first write into words that are not mine */
+    osd_seen = 1;
+    menu_layer_update(0);
     uint32_t block = (cur_list == LIST_A) ? LIST_B : LIST_A;
     /* two rebuilds in one display frame would write into the list the HVS
        is still scanning; wait for it to move to the current one first */
@@ -1557,10 +1572,10 @@ static void show_black(void)
 
 static void hide(void)
 {
-    /* Native HVS plane ownership is genuinely relinquished here.
-     * This is the proper time to revoke the keyboard OSD gate. */
-    __atomic_store_n(&frf_osd_native_video_active,0u,__ATOMIC_RELEASE);
+    /* rtg_idle() says each frame whether Picasso96's screen can carry the
+       menu: clearing the gate here first would lose an F12 pressed between. */
     if (!cur_list) return;
+    __atomic_store_n(&frf_osd_native_video_active,0u,__ATOMIC_RELEASE);
     /* An AGS exit during warm reboot must not restore the stale P96 list. */
     if (frf_reset_pal_active()) return;
     uint32_t live = reg_rd(REG_DISPLIST1);
@@ -1656,121 +1671,53 @@ void aga_video_set_window(int mode, int x, int y, int w, int h)
  * Crta se u frame kao debug znamenke: font piksel je dva hires stupca po
  * jednoj liniji (dva reda woven framea), unutar dijela framea na ekranu.
  * Font je moj vlastiti 5 x 7. */
-static const char osd_chars[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ %:.-<>/()";
-static const uint8_t osd_font[][7] = {
-    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},   /* 0 1 */
-    {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}, {0x1F,0x02,0x04,0x02,0x01,0x11,0x0E},   /* 2 3 */
-    {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}, {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E},   /* 4 5 */
-    {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}, {0x1F,0x01,0x02,0x04,0x08,0x08,0x08},   /* 6 7 */
-    {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C},   /* 8 9 */
-    {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}, {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E},   /* A B */
-    {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}, {0x1C,0x12,0x11,0x11,0x11,0x12,0x1C},   /* C D */
-    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}, {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10},   /* E F */
-    {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}, {0x11,0x11,0x11,0x1F,0x11,0x11,0x11},   /* G H */
-    {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}, {0x07,0x02,0x02,0x02,0x02,0x12,0x0C},   /* I J */
-    {0x11,0x12,0x14,0x18,0x14,0x12,0x11}, {0x10,0x10,0x10,0x10,0x10,0x10,0x1F},   /* K L */
-    {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}, {0x11,0x11,0x19,0x15,0x13,0x11,0x11},   /* M N */
-    {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}, {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10},   /* O P */
-    {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}, {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11},   /* Q R */
-    {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}, {0x1F,0x04,0x04,0x04,0x04,0x04,0x04},   /* S T */
-    {0x11,0x11,0x11,0x11,0x11,0x11,0x0E}, {0x11,0x11,0x11,0x11,0x11,0x0A,0x04},   /* U V */
-    {0x11,0x11,0x11,0x15,0x15,0x15,0x0A}, {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11},   /* W X */
-    {0x11,0x11,0x11,0x0A,0x04,0x04,0x04}, {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F},   /* Y Z */
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, {0x18,0x19,0x02,0x04,0x08,0x13,0x03},   /* razmak % */
-    {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00}, {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C},   /* : . */
-    {0x00,0x00,0x00,0x1F,0x00,0x00,0x00}, {0x02,0x04,0x08,0x10,0x08,0x04,0x02},   /* - < */
-    {0x08,0x04,0x02,0x01,0x02,0x04,0x08}, {0x00,0x01,0x02,0x04,0x08,0x10,0x00},   /* > / */
-    {0x02,0x04,0x08,0x08,0x08,0x04,0x02}, {0x08,0x04,0x02,0x02,0x02,0x04,0x08},   /* ( ) */
-};
-
-/* kamo crtež ide: frame (ili oba pagea woven jednog), njegovi redovi,
-   redovi po liniji, i dio njega na ekranu */
-struct osd_fb { uint32_t *d; int rows, ry, x0, y0, w, h; };
-
-static void osd_fill(const struct osd_fb *f, int x, int y, int w, int h, uint32_t col)
-{
-    y *= f->ry; h *= f->ry;
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > AGA_OUT_W) w = AGA_OUT_W - x;
-    if (y + h > f->rows) h = f->rows - y;
-    for (int j = 0; j < h; j++)
-        for (int i = 0; i < w; i++)
-            f->d[(y + j) * AGA_OUT_W + x + i] = col;
-}
-
-static int osd_glyph(char c)
-{
-    if (c >= 'a' && c <= 'z') c = (char)(c - 32);
-    for (int i = 0; osd_chars[i]; i++) if (osd_chars[i] == c) return i;
-    return 36;                                     /* razmak */
-}
-
-#define OSD_CW 12      /* character cell: 6 font piksela od 2 stupca */
-#define OSD_CH 9       /* ...i 9 linija, 7 njih glyph */
-
-static void osd_text(const struct osd_fb *f, int x, int y, const char *s, uint32_t col)
-{
-    for (; *s; s++, x += OSD_CW) {
-        const uint8_t *g = osd_font[osd_glyph(*s)];
-        for (int r = 0; r < 7; r++)
-            for (int c = 0; c < 5; c++)
-                if (g[r] & (0x10 >> c)) osd_fill(f, x + 2 * c, y + r, 2, 1, col);
-    }
-}
-
-static int osd_len(const char *s) { int n = 0; while (s[n]) n++; return n; }
-
-/* broj kao tekst, bez biblioteke */
-static char *osd_num(char *p, int v)
-{
-    char t[12];
-    int n = 0;
-    if (v < 0) { *p++ = '-'; v = -v; }
-    do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v && n < 11);
-    while (n) *p++ = t[--n];
-    *p = 0;
-    return p;
-}
-
-/* ---- što menu pokazuje i mijenja (core 0 mijenja, core 3 crta) ---- */
-extern void aga_tone_get(int *bright, int *gamma, int *weave);   /* aga_glue.c */
-static volatile int osd_open, osd_row, osd_saved, hud_on;
-/* Snapshot slots are UI-only until an atomic CPU+chipset+RAM state backend
- * and the WHDLoad drawer path bridge exist. Never write fake .ss files. */
-static volatile int osd_ss_slot = 1;
-static volatile int osd_ss_unavailable;
-static volatile int osd_adf_slot=1,osd_adf_result;
-static volatile int osd_reset_confirm;
-/* kako se OSD otvara ($5288 + mode, agaboot OSD, Boot settings): 0 nikako,
-   1 Ctrl + Alt + Help, 2 to ili USB padov Select (default), 3 to ili
-   stickovi načini - dvije tipke držane, fire + Up Down Up Down, što
-   shoot-'em-up radi sam od sebe, pa se traže */
-static volatile int osd_mode = 2;
-static volatile int osd_save_req;              /* "Save for this game": agaboot ga čuva (SEL_OSD) */
+#ifdef FRF_PI4_XHCI_HID
+#define FRF_MENU_MODEL "Raspberry Pi 4"
+#else
+#define FRF_MENU_MODEL "Raspberry Pi 3"
+#endif
+#include "frf_pi3_build_version.h"
+#include "frf_kick.h"
+#include "frf_usb_owner.h"
+#ifdef FRF_PI4_XHCI_HID
+static const char *frf_bt_text(int row) { return row ? "None" : "Not on the Pi 4 yet"; }
+static int  frf_bt_pairing(void) { return 0; }
+static void frf_bt_keep(uint8_t *to, unsigned room) { (void)to; (void)room; }
+static void frf_bt_pair(void) { }
+static void frf_bt_forget(void) { }
+#else
+#include "../Emu68/src/frf_bt/frf_bt.h"
+#endif
+#include "frf_machine_set.h"
+static const char *osd_rate_note(void);
+static const char *rate_no;                     /* why HDMI could not go to 60 Hz (rate_service) */
+#define FRF_MENU_VERSION FRF_PI3_RELEASE_VERSION
+static int osd_value(int item);
+static void osd_change(int item, int dir);
+static void osd_queue(int item, int dir);
 static void osd_set_open(int on);              /* niže: otvaranje skriva i port 1 od igre */
+static void osd_info_text(int item, char *buf);
+static int osd_rtg_screen(void);
+static int osd_state_used(int slot);
+static const char *osd_state_text(int load);
+static int osd_gw_busy(void);
+static void osd_gw_text(char *buf);
+static void osd_mouse_text(char *buf);
+static void osd_link_text(char *buf);
+static int hud_temp = -1, hud_fps = -1, hud_mhz = -1;
+static uint32_t hud_thr;
+#include "frf_menu.h"
 
-enum { OI_SCAN, OI_SHAPE, OI_MASK, OI_LOOK, OI_SIZE, OI_SCALE, OI_BRIGHT, OI_GAMMA, OI_FLICKER,
-       OI_HUD, OI_SAVE, OI_SS_SLOT, OI_SS_WRITE, OI_SS_READ, OI_HDMI_VOLUME,
-       OI_DISPLAY_DETAIL, OI_DF_SLOT, OI_DF0_INSERT, OI_DF0_EJECT,
-       OI_DF1_INSERT, OI_DF1_EJECT, OI_AMIGA_RESET, OI_SOFT_H, OI_SOFT_V, OI_CLOSE, OI_N };
-static const char *const osd_label[OI_N] = {
-    "SCANLINES", "SHAPE", "CRT MASK", "LOOK", "SIZE", "SCALE", "BRIGHTNESS", "GAMMA",
-    "FLICKER FIXER", "MONITOR", "SAVE FOR THIS GAME", "STATE SLOT", "SAVE STATE",
-    "LOAD STATE", "HDMI VOLUME", "DISPLAY DETAIL", "ADF SLOT",
-    "DF0 INSERT", "DF0 EJECT", "DF1 INSERT", "DF1 EJECT",
-    "AMIGA SOFT RESET", "SOFT H", "SOFT V", "CLOSE",
-};
-/* Size (RTG Imageov): koliko se framea pokazuje - FULL zadržava igrin
-   border, pa ga Fill i dalje pokazuje oko slike; 640x256 ili Auto ispune
-   ekran samom igrom */
-static const char *const size_names[5] = { "FULL", "720X272", "640X256", "CUSTOM", "AUTO" };
-static const char *const look_names[3]  = { "SHARP", "SMOOTH", "TV" };
-static const char *const shape_names[6] = { "EVEN", "CRISP", "WHOLE", "WHOLE FILL", "BEAM", "BEAM FILL" };
-static const char *const scale_names[8] = { "4:3", "INTEGER", "FILL", "5:4", "16:9", "16:10", "21:9", "32:9" };
-static const char *const gamma_names[3] = { "EXACT", "CRT", "LIGHTER" };
-static const int bright_pct[5] = { 100, 110, 120, 135, 150 };
+extern void aga_tone_get(int *bright, int *gamma, int *weave);   /* aga_glue.c */
 
+#include "../Emu68/src/frf_usb/tinyusb/frf_greaseweazle.h"
+extern volatile uint8_t frf_cpu_interpreter;        /* ExecutionLoop.c */
+extern volatile uint32_t frf_cpu_speed_ips;
+extern void emu68_raise_snap(void);
+static int gw_unit, gw_slot = 1;
+static const char *gw_no;                           /* why it did not even start */
+
+static int osd_same(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
 static int osd_value(int item)
 {
     int b, g, w;
@@ -1788,96 +1735,158 @@ static int osd_value(int item)
     case OI_GAMMA:   return g;
     case OI_FLICKER: return w;
     case OI_HUD:     return hud_on;
+    case OI_RGBLOCK: return rgb_lock;
+    case OI_KICK:    return frf_kick_next;
+    case OI_CHIPSET: return frf_machine_next.chipset;
+    case OI_VIDEO:   return frf_machine_next.video;
+    case OI_CHIPRAM: return frf_machine_next.chip;
+    case OI_USBDRV:  return frf_usb_next;
+    case OI_PPC:     return frf_ppc_next;
+    case OI_FIRST: {
+        const char *f = frf_boot_first();
+        if (!f[0]) return 0;
+        for (int i = 0; i < frf_boot_drive_count(); i++) if (osd_same(f, frf_boot_drive_name(i))) return i + 2;
+        return osd_same(f, "DF0");
+    }
     case OI_SS_SLOT: return osd_ss_slot;
     case OI_HDMI_VOLUME: return aga_hdmi_volume_get();
-    /* This is HDMI presentation detail, NOT the game's BPLCON0 resolution.
-       SHARP vs TV horizontal filtering comes from the existing renderer. */
-    case OI_DISPLAY_DETAIL: return cur_look == 0 ? 1 : 0;
-    case OI_DF_SLOT: return osd_adf_slot;
-    case OI_DF0_EJECT: return aga_disk_drive_present(0);
-    case OI_DF1_EJECT: return aga_disk_drive_present(1);
+    case OI_DRIVE:   return osd_drive;
+    case OI_OPENWITH: return osd_mode;
+    case OI_INTERP:  return frf_cpu_interpreter;
+    case OI_SPEED:   for (int i = 1; i < OSD_NSPEED; i++) if (cpu_speeds[i].ips == frf_cpu_speed_ips) return i;
+                     return 0;
+    case OI_GW_UNIT: return gw_unit;
+    case OI_GW_SLOT: return gw_slot;
     }
     return 0;
 }
 
-static void osd_value_text(int item, char *buf)
-{
-    int v = osd_value(item);
-    const char *s = 0;
-    switch (item) {
-    case OI_SCAN:
-        if (!v) { s = "OFF"; break; }
-        { char *p = osd_num(buf, v); p[0] = '%'; p[1] = 0; }
-        return;
-    case OI_MASK:
-        if (!v) { s = "OFF"; break; }
-        { char *p = osd_num(buf, 25 * v); p[0] = '%'; p[1] = 0; }
-        return;
-    case OI_SHAPE:   s = shape_names[v >= 0 && v < 6 ? v : 0]; break;
-    case OI_LOOK:    s = look_names[v >= 0 && v < 3 ? v : 1]; break;
-    case OI_SIZE:    s = size_names[v >= 0 && v < 5 ? v : 0]; break;
-    case OI_SCALE:   s = scale_names[v & 7]; break;
-    case OI_SOFT_H: case OI_SOFT_V: {char *p=osd_num(buf,v);p[0]='%';p[1]=0;} return;
-    case OI_BRIGHT:  { char *p = osd_num(buf, bright_pct[v >= 0 && v < 5 ? v : 0]); p[0] = '%'; p[1] = 0; } return;
-    case OI_GAMMA:   s = gamma_names[v >= 0 && v < 3 ? v : 0]; break;
-    case OI_FLICKER: case OI_HUD: s = v ? "ON" : "OFF"; break;
-    case OI_SAVE:    s = osd_saved ? "OK" : ""; break;               /* sačuvano kad igra završi */
-    case OI_SS_SLOT:
-        { char *p=osd_num(buf,v); *p=0; } return;
-    case OI_SS_WRITE: case OI_SS_READ:
-#ifdef FRF_SNAP_DEV_CAPTURE
-        {unsigned n=frf_snap_slot_count();unsigned slot=(unsigned)(osd_ss_slot-1);
-         int st=frf_snap_slot_status();
-         s=frf_snap_readiness(n,osd_ss_slot,st);
-         if(!s) {
-            if(st==2)s="SAVING";
-            else if(st==5)s="LOADING";
-            else if(st==3&&item==OI_SS_WRITE)s="SAVED";
-            else if(st==4&&item==OI_SS_READ)s="LOADED";
-            else if(st==-6)s="BUSY";
-            else if(st<0)s="REFUSED";
-            else s=slot>=n?"NO SLOT":item==OI_SS_READ&&!frf_snap_slot_used(slot)?"EMPTY":frf_snap_slot_used(slot)?"USED":"READY";
-         }}
+#include "frf_settings.h"
+
+#ifdef FRF_PI4_XHCI_HID
+#define FRF_GW_ABSENT "Not on the Pi 4 yet"
 #else
-        s="NO ENGINE";
+#define FRF_GW_ABSENT "Not connected"
 #endif
-        break;
-    case OI_HDMI_VOLUME:
-        if (v < 0) { s = "MUTE"; break; }
-        {
-            static const int pc[5]={100,150,200,300,400};
-            char *p=osd_num(buf,pc[v < 5 ? v : 2]); *p++='%'; *p=0;
+static int osd_gw_busy(void)
+{
+    struct frf_gw_state s;
+    frf_gw_get(&s);
+    return s.state == GW_READING || s.state == GW_WRITING;
+}
+static void osd_gw_text(char *p)
+{
+    struct frf_gw_state s;
+    frf_gw_get(&s);
+    if (gw_no) { osd_cat(p, gw_no); return; }
+    switch (s.state) {
+    case GW_READING: case GW_WRITING:
+        p = osd_cat(p, s.state == GW_READING ? "Reading " : "Writing ");
+        p = osd_num(p, s.track + 1); p = osd_cat(p, " of 160"); break;
+    case GW_READ_DONE:  p = osd_cat(p, s.unreadable ? "Read" : "Read, all good"); break;
+    case GW_WRITE_DONE: osd_cat(p, "Written and checked"); return;
+    case GW_FAILED:     osd_cat(p, frf_gw_error_text(s.error)); return;
+    default:            osd_cat(p, s.present ? "Ready" : FRF_GW_ABSENT); return;
+    }
+    if (s.unreadable) { p = osd_cat(p, ", "); p = osd_num(p, s.unreadable); osd_cat(p, " bad"); }
+}
+
+/* which mouse, and the presses that came from it: whether a click that does
+   nothing was lost on the way in or later */
+static void osd_mouse_text(char *p)
+{
+    extern void frf_tinyusb_mouse_identity_stats(uint32_t *id, uint32_t *eligible);
+    extern volatile uint32_t frf_mouse_clicks[2];
+    extern uint32_t frf_tinyusb_mice(void);
+    static const char hex[] = "0123456789ABCDEF";
+    uint32_t id, e;
+    if (!frf_tinyusb_mice()) { osd_cat(p, "None"); return; }
+    frf_tinyusb_mouse_identity_stats(&id, &e);
+    for (int i = 28; i >= 0; i -= 4) { *p++ = hex[id >> i & 15]; if (i == 16) *p++ = ':'; }
+    p = osd_cat(p, "  left ");  p = osd_num(p, (int)(frf_mouse_clicks[0] % 10000u));
+    p = osd_cat(p, " right "); osd_num(p, (int)(frf_mouse_clicks[1] % 10000u));
+}
+/* what got lost or came late between the hub and the Pi: the controller is run by hand (hcd_dwc2.c) */
+static void osd_link_text(char *p)
+{
+#ifdef FRF_PI4_XHCI_HID
+    osd_cat(p, "-");
+#else
+    extern volatile uint32_t frf_dwc2_stat[4];
+    p = osd_cat(p, "lost "); p = osd_num(p, (int)(frf_dwc2_stat[0] % 100000u));
+    p = osd_cat(p, " late "); p = osd_num(p, (int)(frf_dwc2_stat[1] % 100000u));
+    p = osd_cat(p, " twice "); p = osd_num(p, (int)(frf_dwc2_stat[2] % 100000u));
+    p = osd_cat(p, " gap "); osd_num(p, (int)(frf_dwc2_stat[3] % 100000u));
+#endif
+}
+static int osd_state_used(int slot)
+{
+#ifdef FRF_SNAP_DEV_CAPTURE
+    return (int)frf_snap_slot_used((unsigned)slot);
+#else
+    (void)slot; return 0;
+#endif
+}
+static const char *osd_state_text(int load)
+{
+#ifdef FRF_SNAP_DEV_CAPTURE
+    unsigned slot = (unsigned)(osd_ss_slot - 1);
+    int st = frf_snap_slot_status();
+    if (slot >= frf_snap_slot_count()) return frf_snap_error_text(SNAP_ST_NO_RAM);
+    if (slot != osd_ss_asked || load != osd_ss_load) return "";     /* that was another request */
+    if (st == SNAP_ST_SAVING)  return "Saving...";
+    if (st == SNAP_ST_LOADING) return "Loading...";
+    if (st == SNAP_ST_SAVED)   return "Saved";
+    if (st == SNAP_ST_LOADED)  return "Loaded";
+    return st < 0 ? frf_snap_error_text(st) : "";
+#else
+    (void)load; return "Not in this kernel";
+#endif
+}
+static void osd_info_text(int item, char *p)
+{
+    switch (item) {
+    case OI_I_MACHINE: osd_cat(p, FRF_MENU_MODEL); break;
+    case OI_I_CPU:     osd_cat(p, frf_cpu_interpreter > 1 ? "68040, interpreted (Emu68)" : "68040 JIT (Emu68)"); break;
+    case OI_I_CHIP:    p = osd_cat(p, frf_chipset_name[frf_machine_now.chipset]); p = osd_cat(p, frame_ntsc ? ", NTSC, " : ", PAL, "); osd_cat(p, frf_chip_name[frf_machine_now.chip]); break;
+    case OI_I_SCREEN:  osd_cat(p, osd_rtg_screen() ? "RTG (Picasso96)" : frame_woven ? "Amiga, flicker fixed" : "Amiga"); break;
+    case OI_I_HDMI:    p = osd_num(p, (int)disp_w); p = osd_cat(p, "x"); osd_num(p, (int)disp_h); break;
+    case OI_I_CLOCK:   if (hud_mhz < 0) osd_cat(p, "-"); else { p = osd_num(p, hud_mhz); osd_cat(p, " MHz"); } break;
+    case OI_I_TEMP:    if (hud_temp < 0) osd_cat(p, "-"); else { p = osd_num(p, hud_temp); osd_cat(p, " C"); } break;
+    case OI_I_PPC: {
+        extern int frf_ppc_state(uint64_t *, uint32_t *);
+        static uint64_t t0, idle0; static uint32_t busy;
+        uint64_t idle = 0, t, f; uint32_t units = 0;
+        const int st = frf_ppc_state(&idle, &units);
+        if (st < 2) { osd_cat(p, st ? "Waiting" : "Off"); break; }
+        __asm__ volatile("mrs %0, CNTPCT_EL0; mrs %1, CNTFRQ_EL0" : "=r"(t), "=r"(f));
+        if (t - t0 > f / 2) {
+            const uint64_t d = t - t0, w = idle - idle0;
+            busy = w >= d ? 0 : (uint32_t)((d - w) * 100u / d);
+            t0 = t; idle0 = idle;
         }
-        return;
-    case OI_DISPLAY_DETAIL: s = v ? "HIRES FX" : "LORES FX"; break;
-    case OI_DF_SLOT: {
-        char *p=osd_num(buf,v);*p++=' ';
-        const char *state=aga_disk_slot_available(v-1) ? "READY" : "EMPTY";
-        while(*state) *p++=*state++;
-        *p=0;
-        return;
-    }
-    case OI_DF0_INSERT: case OI_DF1_INSERT:
-        if(osd_adf_result==1) s="NO ADF";
-        else if(osd_adf_result==3) s="DIRTY";
-        else if(osd_adf_result==2) s="INSERTED";
-        else s=aga_disk_slot_available(osd_adf_slot-1) ? "READY" : "NO ADF";
+        p = osd_cat(p, "On, "); p = osd_num(p, (int)busy); p = osd_cat(p, "% busy, "); p = osd_num(p, (int)units); osd_cat(p, " blocks");
         break;
-    case OI_DF0_EJECT: case OI_DF1_EJECT:
-        s=osd_adf_result==3?"DIRTY":v?"INSERTED":"EMPTY";
-        break;
-    case OI_AMIGA_RESET: s=osd_reset_confirm ? "CONFIRM" : "SELECT"; break;
-    default:         s = ""; break;
     }
-    int i = 0;
-    while (s[i]) { buf[i] = s[i]; i++; }
-    buf[i] = 0;
+    case OI_I_CORE1: {
+        extern volatile uint32_t frf_core1_round_us, frf_core1_sound_us;
+        extern int frf_ppc_on(void);
+        if (!frf_ppc_on()) { osd_cat(p, "USB only"); break; }
+        p = osd_num(p, (int)frf_core1_round_us); p = osd_cat(p, " us, sound "); p = osd_num(p, (int)frf_core1_sound_us); osd_cat(p, " us");
+        break;
+    }
+    case OI_I_POWER:   /* GET_THROTTLED: now in bits 0-3, since power-on in 16-19 */
+        osd_cat(p, (hud_thr & 1) ? "Voltage too low" : (hud_thr & 6) ? "Slowed down" : (hud_thr & 8) ? "Hot"
+                 : (hud_thr & 0x10000) ? "OK now, was too low" : "OK"); break;
+    default: *p = 0;
+    }
 }
 
 /* Left (-1) / Right (+1) na liniji: isto kao agabootov control word */
 static void osd_change(int item, int dir)
 {
     int v = osd_value(item);
+    set_touched = 1;
     switch (item) {
     case OI_SCAN: {
         int step = (v + (dir > 0 ? 0 : 24)) / 25 + dir;          /* na sljedeći step od 25% */
@@ -1896,51 +1905,93 @@ static void osd_change(int item, int dir)
     case OI_FLICKER: aga_flickerfix(!v); break;
     case OI_HUD:     hud_on = !v; break;
     case OI_SS_SLOT:
-#ifdef FRF_SNAP_DEV_CAPTURE
-        {int n=(int)frf_snap_slot_count();if(!n)n=4;if(v>n)v=1;osd_ss_slot=(v-1+dir+n)%n+1;}
-#else
-        osd_ss_slot=frf_osd_slot_step(v,dir);
-#endif
-        osd_ss_unavailable=0;break;
+        osd_ss_slot=(v-1+dir+4)%4+1;break;
     case OI_HDMI_VOLUME:
         aga_hdmi_volume(frf_osd_volume_step(v,dir));
         break;
-    case OI_DISPLAY_DETAIL:
-        /* Emulated game stays in its own low-/hires mode. This selects
-         * the existing HVS sharp/TV presentation filter only. */
-        aga_video_set_look(dir > 0 ? 0 : 2);
-        break;
     case OI_SS_WRITE: case OI_SS_READ:
 #ifdef FRF_SNAP_DEV_CAPTURE
-        if(item==OI_SS_WRITE)frf_snap_request_slot((unsigned)(osd_ss_slot-1));
-        else frf_snap_request_load((unsigned)(osd_ss_slot-1));
-#else
-        osd_ss_unavailable=1;
+        osd_ss_asked=(unsigned)(osd_ss_slot-1);osd_ss_load=item==OI_SS_READ;
+        if(osd_ss_load)frf_snap_request_load(osd_ss_asked);
+        else frf_snap_request_slot(osd_ss_asked);
 #endif
         return;
-    case OI_DF_SLOT:
-        osd_adf_slot = ((osd_adf_slot-1+dir+4)%4)+1;
-        osd_adf_result=0;
+    case OI_DRIVE:
+        osd_drive ^= 1; osd_disk_msg = 0;
         return;
-    case OI_DF0_INSERT: case OI_DF1_INSERT: {
-        int rc=aga_disk_slot_insert(item==OI_DF0_INSERT ? 0 : 1,osd_adf_slot-1);
-        osd_adf_result=rc==1 ? 2 : rc==-2 ? 3 : 1;
-        return;
-    }
-    case OI_DF0_EJECT: case OI_DF1_EJECT: {
-        int drive=item==OI_DF0_EJECT ? 0 : 1;
-        if(aga_disk_drive_dirty(drive)) {osd_adf_result=3;return;}
-        aga_disk_command(drive ? 0xE1u : 0xE0u);
-        osd_adf_result=0;
+    case OI_DISK1: case OI_DISK2: case OI_DISK3: case OI_DISK4: {
+        int rc=aga_disk_slot_insert(osd_drive,item-OI_DISK1);
+        osd_disk_msg=rc==1 ? 0 : rc==-2 ? 2 : 1;
         return;
     }
-    case OI_AMIGA_RESET:
-        if(!osd_reset_confirm) {
-            osd_reset_confirm=1;
-        } else {
-            osd_set_open(0);
-            frf_vcia_guest_soft_reset_request();
-        }
+    case OI_FILE: {
+        char name[26];
+        fl_short(name,frf_files.f[fl_row].name,25);
+        fl_msg=aga_file_load(osd_drive,fl_row,name);
+        return;
+    }
+    case OI_EJECT:
+        if(aga_disk_drive_dirty(osd_drive)) {osd_disk_msg=2;return;}
+        aga_disk_command(osd_drive ? 0xE1u : 0xE0u);
+        osd_disk_msg=0;
+        return;
+    case OI_KICK: if (frf_kicks) frf_kick_next = (v + dir + frf_kicks) % frf_kicks; return;
+    case OI_CHIPSET: frf_machine_next.chipset = (v + dir + 3) % 3; return;
+    case OI_VIDEO:   frf_machine_next.video = (v + dir + 3) % 3; return;
+    case OI_CHIPRAM: frf_machine_next.chip = (v + dir + 3) % 3; return;
+    case OI_USBDRV:  frf_usb_next = !frf_usb_next; return;
+    case OI_PPC:     frf_ppc_next = !frf_ppc_next; return;
+    case OI_RGBLOCK: rgb_lock = !v; return;
+    case OI_HDF1: case OI_HDF2: case OI_HDF3: case OI_HDF4: {
+        struct frf_hdf *h = &frf_files.hdf[item - OI_HDF1];
+        if (!h->on) return;
+        for (int k = 0; k < FRF_FILES_HDFS; k++) if (&frf_files.hdf[k] != h && frf_files.hdf[k].boot) { frf_files.hdf[k].boot = 0; frf_hdf_boot((unsigned)k, 0); }
+        h->boot = !h->boot; frf_hdf_boot((unsigned)(item - OI_HDF1), h->boot);
+        return;
+    }
+    case OI_ACT_OFF: frf_switch_off(1); return;
+    case OI_SETSAVE: set_save(0); return;
+    case OI_SETSTD:  set_save(1); return;
+    case OI_FIRST: {
+        int n = frf_boot_drive_count() + 2;
+        if (!frf_kick_hooked) return;
+        v = (v + dir + n) % n;
+        frf_boot_set_first(!v ? "" : v == 1 ? "DF0" : frf_boot_drive_name(v - 2));
+        return;
+    }
+    case OI_START: {
+        int go_on = frf_boot_holding() && frf_kick_next == frf_kick_now && !frf_machine_pending() && !frf_usb_pending() && !frf_ppc_pending();
+        osd_set_open(0);
+        if (!go_on) frf_vcia_guest_soft_reset_request();
+        return;
+    }
+    case OI_ACT_PAUSE: { extern int frf_usb_may_pause(void); if (!frf_usb_may_pause()) return; }   /* AmigaOS brings the keys: nothing could end it */
+        frf_pause(!frf_paused); return;
+    case OI_INTERP:
+        frf_cpu_interpreter = (uint8_t)((v + dir + 3) % 3);
+        emu68_raise_snap();                         /* the 68k takes it up between two instructions */
+        return;
+    case OI_SPEED:
+        frf_cpu_speed_ips = cpu_speeds[(v + dir + OSD_NSPEED) % OSD_NSPEED].ips;
+        emu68_raise_snap();
+        return;
+    case OI_GW_UNIT: gw_unit = (v + dir + 5) % 5; gw_no = 0; return;
+    case OI_GW_SLOT: gw_slot = (v + dir + 4) % 4; gw_no = 0; return;
+    case OI_GW_READ: case OI_GW_WRITE:
+        gw_no = 0;
+        if (osd_gw_busy()) frf_gw_cancel();
+        else gw_no = aga_gw_start(item == OI_GW_WRITE, gw_unit, gw_slot);
+        return;
+    case OI_BT_PAIR: frf_bt_pair(); return;
+    case OI_BT_FORGET: frf_bt_forget(); return;
+    case OI_OPENWITH: osd_mode = (v - 1 + dir + 3) % 3 + 1; return;
+    case OI_ACT_RESET:
+        osd_set_open(0);
+        frf_vcia_guest_soft_reset_request();
+        return;
+    case OI_ACT_REBOOT:
+        osd_set_open(0);
+        aga_reboot(0);
         return;
     default: return;
     }
@@ -1950,7 +2001,7 @@ static void osd_change(int item, int dir)
 /* aga_glue.c, core 0: tipka koju je igra pročitala, Amiga key code i
    up/down. 1 = menu ju je uzeo - igra ju ne smije vidjeti. */
 /* Invoked on AGA CPU from the direct HID hotkey request. */
-static volatile uint32_t frf_osd_open_count,frf_osd_render_count;
+static volatile uint32_t frf_osd_open_count;
 static volatile uint32_t frf_osd_key_calls,frf_osd_last_key;
 extern volatile uint32_t frf_osd_input_emitted,frf_osd_input_drained;
 extern volatile uint32_t frf_osd_last_emitted,frf_osd_last_drained;
@@ -1958,43 +2009,68 @@ extern volatile uint32_t frf_osd_hotkey_accepted;
 extern void frf_native_usb_keyboard_stats(uint32_t out[5]);
 void aga_osd_shortcut(void)
 {
-    int new_state=!__atomic_load_n(&osd_open,__ATOMIC_ACQUIRE);
-    osd_set_open(new_state);
     frf_osd_open_count++;
-    kprintf("[FRF OSD] toggle=%u state=%d mode=%d\n",
-            frf_osd_open_count,new_state,(int)osd_mode);
+    osd_by_pad = 0;
+    if (osd_open) osd_set_open(0); else osd_show(-1);
+    kprintf("[FRF OSD] toggle=%u state=%d mode=%d\n", frf_osd_open_count, (int)osd_open, (int)osd_mode);
+}
+static uint64_t osd_shut_at;                    /* when the menu last closed */
+int aga_osd_was_open(void)                      /* open, or so shortly ago that the key that closed it is still under way */
+{
+    uint64_t t, f;
+    __asm__ volatile("mrs %0, CNTVCT_EL0; mrs %1, CNTFRQ_EL0" : "=r"(t), "=r"(f));
+    return osd_open || (osd_shut_at && t - osd_shut_at < f * 3 / 10);
+}
+/* frf_usb_lend.c: AmigaOS is gone and no key comes through. Start-up, USB driver: its line says why */
+void aga_osd_usb_notice(int on)
+{
+    static int ours;
+    if (on && !osd_open) {
+        int n = 0;
+        osd_show(OSD_CAT_START);
+        while (n < (int)sizeof rows_start && rows_start[n] != OI_USBDRV) n++;
+        osd_row = n; ours = 1;
+    } else if (!on) { if (ours && osd_open) osd_set_open(0); ours = 0; }
+}
+#define KEY_F12 0x7E                            /* the USB keyboard's own code: no Amiga key */
+/* A key pressed in the menu and let go after it closed is still the menu's;
+   one held since before it opened is the Amiga's, whose release it must see. */
+static uint32_t osd_held[4];
+static void osd_held_set(int code) { osd_held[(code >> 5) & 3] |= 1u << (code & 31); }
+static int  osd_held_take(int code)
+{
+    uint32_t b = 1u << (code & 31), *w = &osd_held[(code >> 5) & 3];
+    int mine = (*w & b) != 0;
+    *w &= ~b;
+    return mine;
 }
 int aga_osd_key(int code, int up)
 {
     __atomic_add_fetch(&frf_osd_key_calls,1u,__ATOMIC_RELAXED);
     __atomic_store_n(&frf_osd_last_key,(uint32_t)(code | (up?0x80:0)),__ATOMIC_RELAXED);
-    static int lctrl, lalt, lshift;
-    if (code == 0x63) { lctrl = !up; return 0; }  /* Left Ctrl only; RCtrl translated afterward */
-    if (code == 0x64) { lalt = !up; return 0; }    /* Left Alt only */
-    if (code == 0x65) return 0;                   /* Right Alt is not a shortcut modifier */
-    if (code == 0x60) { lshift = !up; return 0; }
-    if (code == 0x61 || code == 0x66 || code == 0x67) return 0;   /* Shift, Amiga */
+    if (code >= 0x60 && code <= 0x67) return 0;                  /* Shift, Caps, Ctrl, Alt, Amiga: always the Amiga's */
     if (!osd_open) {
-        if (code == 0x7e && !up && lctrl && (lalt || lshift) && osd_mode >= 1) { /* LCtrl + LAlt/LShift + F12 */
-            osd_set_open(1);
-            return 1;
-        }
-        return 0;
+        if (up) return osd_held_take(code);
+        if (code != KEY_F12) return 0;                           /* whatever agaboot set for the pad */
+        osd_by_pad = 0;
+        osd_held_set(code);
+        osd_show(-1);
+        return 1;
     }
-    if (up) return 1;
+    if (up) return osd_held_take(code);
+    osd_held_set(code);
+    osd_by_pad = 0;
+    osd_dirty = 1;
     switch (code) {
-    case 0x4C: osd_reset_confirm=0; osd_adf_result=0; osd_row=(osd_row+OI_N-1)%OI_N; break;
-    case 0x4D: osd_reset_confirm=0; osd_adf_result=0; osd_row=(osd_row+1)%OI_N; break;
-    case 0x4F: osd_change(osd_row, -1); break;                   /* Left */
-    case 0x4E: osd_change(osd_row, +1); break;                   /* Right */
-    case 0x44: case 0x43: case 0x40:                             /* Return, Enter, Space */
-        if (osd_row == OI_SAVE) { osd_save_req = 1; osd_saved = 1; }
-        else if (osd_row == OI_CLOSE) osd_set_open(0);
-        else if (osd_row == OI_DISPLAY_DETAIL)
-            aga_video_set_look(osd_value(OI_DISPLAY_DETAIL) ? 2 : 0);
-        else osd_change(osd_row, +1);
-        break;
-    case 0x45: case 0x7e: osd_set_open(0); break;                   /* Esc or F12 */
+    case 0x4C: case 0x7A: menu_step(-1); break;                   /* cursor, or the mouse wheel */
+    case 0x4D: case 0x7B: menu_step(+1); break;
+    case 0x4F: menu_adjust(-1); break;
+    case 0x4E: menu_adjust(+1); break;
+    case 0x44: case 0x43: case 0x40: menu_choose(); break;         /* Return, Enter, Space */
+    case 0x41: if (fl_open) { fl_parent(); break; }                /* Backspace */
+        /* fall through */
+    case 0x45: menu_leave(); break;                                /* Esc */
+    case KEY_F12: osd_set_open(0); break;
     }
     return 1;
 }
@@ -2014,6 +2090,8 @@ int aga_osd_key(int code, int up)
  * uzimaju taj lock, pa promjena čeka sljedeći 68k I/O read izvan njega
  * (aga_osd_run, vectors.c). */
 volatile int aga_osd_hide;                     /* port 1 neutralan za igru (aga_pad.c) */
+volatile int osd_mev_pend;                     /* the mouse did something in the window */
+static void osd_mouse_run(void);
 volatile int aga_osd_pend;                     /* promjena čeka aga_osd_run */
 static volatile int osd_pend_item, osd_pend_dir;
 static int osd_in_last, osd_wait_release;
@@ -2021,23 +2099,33 @@ static uint64_t osd_both_from, osd_rep_at, osd_closed_at;
 static int osd_flick;                          /* fire držan: Up Down Up Down dosad gurnuto, 0-4 */
 static uint64_t osd_flick_from;
 
+static uint64_t osd_shut_at;
 static void osd_set_open(int on)
 {
+    if (on && !aga_osd_keyboard_active()) return;     /* nothing it could be shown on: keep off the keys */
+    if (osd_open && !on) __asm__ volatile("mrs %0, CNTVCT_EL0" : "=r"(osd_shut_at));
     osd_open = on;
+    osd_calm();
+    osd_press = G_NONE;
     if (on) {
-        osd_saved=0;osd_ss_unavailable=0;osd_adf_result=0;
-        osd_reset_confirm=0;aga_osd_hide=1;
+        static int font_asked;
+        if (!font_asked) {                             /* the ROM as start.c put it: 512 KB at $F80000 */
+            font_asked = 1;
+            kprintf("[FRF OSD] Topaz %s\n", osd_font_from_rom((const uint8_t *)0xffffff9000f80000ull, 0xf80000u, 0x80000u)
+                                            ? "from the Kickstart ROM" : "not in this ROM");
+        }
+        osd_saved = 0; aga_osd_hide = 1;
     }
-    else { osd_reset_confirm=0;aga_osd_hide=0;osd_wait_release=0; }
+    else { osd_help = 0; fl_open = 0; aga_osd_hide = 0; osd_wait_release = 0; }
 }
 
 void aga_osd_soft_reset(void)
 {
     osd_set_open(0);
     osd_saved=0;
-    osd_ss_unavailable=0;
-    osd_row=0;
+    osd_level=osd_row=osd_cat_row=0;
     hud_on=0;
+    if (set_have) { set_phase = 1; set_touched = 0; set_seen = mbox_now(); hud_on = set_now.hud == 1; }
 }
 
 static void osd_queue(int item, int dir)
@@ -2048,9 +2136,22 @@ static void osd_queue(int item, int dir)
     __atomic_store_n(&aga_osd_pend, 1, __ATOMIC_RELEASE);
 }
 
+/* frf_vcia_service, every time, outside the lock: files from USB on their way into a drive */
+int aga_osd_is_open(void) { return osd_open; }
+static const char *osd_rate_note(void) { return rate_no; }
+void aga_osd_files(void)
+{
+    set_picture();
+    if (frf_off && !osd_open) { osd_show(-1); osd_dirty = 1; }    /* its window stays */
+    if (frf_boot_menu_due()) { osd_show(OSD_CAT_START); osd_dirty = 1; }
+    if (fl_service(aga_file_service())) osd_dirty = 1;
+}
+
 /* vectors.c, core 0, izvan locka: promjena koju je pad tražio */
 void aga_osd_run(void)
 {
+    osd_dirty = 1;
+    if (__atomic_exchange_n(&osd_mev_pend, 0, __ATOMIC_ACQ_REL)) osd_mouse_run();
     if (!__atomic_exchange_n(&aga_osd_pend, 0, __ATOMIC_ACQ_REL)) return;
     osd_change(osd_pend_item, osd_pend_dir);
 }
@@ -2069,12 +2170,12 @@ void aga_osd_input(int in)
         return;
     }
     if (!osd_open) {
-        if ((edge & OSDI_SEL) && osd_mode >= 2) { osd_set_open(1); osd_wait_release = 1; osd_both_from = 0; return; }
+        if ((edge & OSDI_SEL) && osd_mode >= 2) { osd_show(-1); osd_wait_release = 1; osd_both_from = 0; return; }
         if (osd_mode < 3) osd_both_from = 0, osd_flick = 0;   /* stickovi načini nisu traženi */
         else if ((in & OSDI_BOTH) == OSDI_BOTH) {
             if (!osd_both_from) osd_both_from = now;
             else if (now - osd_both_from >= 2 * f) {
-                osd_set_open(1);
+                osd_show(-1);
                 osd_wait_release = 1;            /* dvije tipke su još dolje */
                 osd_both_from = 0;
             }
@@ -2089,7 +2190,7 @@ void aga_osd_input(int in)
                 if (!osd_flick) osd_flick_from = now;
                 if (++osd_flick == 4) {
                     osd_flick = 0;
-                    osd_set_open(1);
+                    osd_show(-1);
                     osd_wait_release = 1;        /* fire je još dolje */
                     return;
                 }
@@ -2111,17 +2212,16 @@ void aga_osd_input(int in)
     int act = edge, dirs = in & 15;
     if (edge & 15) osd_rep_at = now + f * 2 / 5;            /* držan smjer ponavlja nakon 0.4 s */
     else if (dirs && now >= osd_rep_at) { act |= dirs; osd_rep_at = now + f * 3 / 20; }   /* ...svakih 0.15 s */
-    if (act & (OSDI_UP|OSDI_DOWN)) {osd_reset_confirm=0;osd_adf_result=0;}
-    if (act & OSDI_UP)    osd_row = (osd_row + OI_N - 1) % OI_N;
-    if (act & OSDI_DOWN)  osd_row = (osd_row + 1) % OI_N;
-    if (act & OSDI_LEFT)  osd_queue(osd_row, -1);
-    if (act & OSDI_RIGHT) osd_queue(osd_row, +1);
-    if (act & OSDI_A) {
-        if (osd_row == OI_SAVE) { osd_save_req = 1; osd_saved = 1; }
-        else if (osd_row == OI_CLOSE) osd_set_open(0);
-        else osd_queue(osd_row, +1);
-    }
-    if (act & (OSDI_B | OSDI_SEL)) osd_set_open(0);
+    osd_by_pad = 1;
+    if (act) osd_dirty = 1;
+    if (act & OSDI_UP)    menu_step(-1);
+    if (act & OSDI_DOWN)  menu_step(+1);
+    if (act & OSDI_LEFT)  menu_adjust(-1);
+    if (act & OSDI_RIGHT) menu_adjust(+1);
+    if (act & OSDI_A)     menu_choose();
+    if (act & OSDI_B)     menu_leave();
+    if (act & OSDI_SEL)   osd_set_open(0);
+    osd_by_pad = 0;
 }
 
 /* $5284 / $5285: monitor line off / on (agaboot HUD); $5286: save request
@@ -2151,8 +2251,6 @@ uint16_t aga_osd_info(int i)
 
 /* ---- monitorove brojke (core 3, svake dvije sekunde dok je uključen) ---- */
 static uint32_t *const hud_req = MBOX_LOW(0x1c80);     /* low memory, kao req */
-static int hud_temp = -1, hud_fps = -1;
-static uint32_t hud_thr;
 static uint64_t hud_next, hud_fps_from;
 static uint32_t hud_frames;
 static int mbox_call_on(uint32_t *b, uint32_t bytes, int wait);
@@ -2162,7 +2260,7 @@ static void hud_sample(void)
     uint64_t now = mbox_now(), f;
     __asm__ volatile("mrs %0, CNTFRQ_EL0" : "=r"(f));
     hud_frames++;
-    if (!hud_fps_from) { hud_fps_from = now; hud_frames = 0; }
+    if (!hud_fps_from || now - hud_fps_from > 3 * f) { hud_fps_from = now; hud_frames = 0; }
     if (now - hud_fps_from >= f) {
         hud_fps = (int)((uint64_t)hud_frames * f / (now - hud_fps_from));
         hud_fps_from = now;
@@ -2176,115 +2274,112 @@ static void hud_sample(void)
     int tpos = c; hud_req[c++] = 0; hud_req[c++] = 0;
     hud_req[c++] = LE32(0x30046); hud_req[c++] = LE32(4); hud_req[c++] = 0;   /* GET_THROTTLED */
     int fpos = c; hud_req[c++] = 0;
+    hud_req[c++] = LE32(0x30002); hud_req[c++] = LE32(8); hud_req[c++] = 0;   /* GET_CLOCK_RATE: ARM */
+    int cpos = c; hud_req[c++] = LE32(3); hud_req[c++] = 0;
     hud_req[c++] = 0;
     hud_req[0] = LE32(c << 2);
     if (mbox_call_on(hud_req, MBOX_BUF_BYTES, 0) == 0) {           /* ne čeka drugog pozivatelja */
         hud_temp = (int)((LE32(hud_req[tpos + 1]) + 500) / 1000);
         hud_thr = LE32(hud_req[fpos]);
+        hud_mhz = (int)(LE32(hud_req[cpos + 1]) / 1000000u);
     }
 }
 
-/* The TinyUSB wheel counter is optional (the alternative native DWC2
- * backend has no report parser). Missing symbols must not break its link. */
-extern void frf_tinyusb_mouse_wheel_stats(uint32_t*,uint32_t*)
-    __attribute__((weak));
-extern void frf_tinyusb_mouse_packet_stats(uint32_t*,uint32_t*) __attribute__((weak));
-extern void frf_tinyusb_mouse_identity_stats(uint32_t*,uint32_t*) __attribute__((weak));
-static void hud_draw(const struct osd_fb *f)
+#include "frf_menu_plane.h"
+
+/* ---- the mouse ---------------------------------------------------------------
+   Core 1 moves the pointer and notes what the buttons did; core 0 does it, as
+   it does the keys. 1: the window has the mouse, the Amiga sees none of it -
+   also until a button pressed in the window is let go. */
+static volatile struct { int16_t x, y; uint8_t what; } osd_mev[16];     /* what: 1 left down, 2 left up, 3 right down, 4 moved with left held */
+static volatile unsigned osd_mev_w, osd_mev_r;
+static void osd_mouse_note(int what, int x, int y)
 {
-    char t[48], *p = t;
-    if (hud_temp >= 0) { p = osd_num(p, hud_temp); *p++ = 'C'; *p++ = ' '; }
-    if (hud_fps >= 0) { p = osd_num(p, hud_fps); *p++ = 'F'; *p++ = 'P'; *p++ = 'S'; }
-    if (frf_tinyusb_mouse_wheel_stats) {
-        uint32_t reports=0,notches=0;
-        frf_tinyusb_mouse_wheel_stats(&reports,&notches);
-        *p++=' '; *p++='W';
-        p=osd_num(p,(int)(notches%100000u));
+    unsigned w = osd_mev_w;
+    if (w - __atomic_load_n(&osd_mev_r, __ATOMIC_ACQUIRE) >= 16u) return;
+    osd_mev[w & 15].x = (int16_t)x; osd_mev[w & 15].y = (int16_t)y; osd_mev[w & 15].what = (uint8_t)what;
+    __atomic_store_n(&osd_mev_w, w + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&osd_mev_pend, 1, __ATOMIC_RELEASE);
+}
+int aga_osd_mouse(int dx, int dy, unsigned b)
+{
+    static unsigned prev;
+    static int mine;
+    b &= 3u;
+    if (!osd_open) {
+        if (frf_paused) { mine = 0; prev = b; return 1; }
+        if (mine && b) return 1;
+        mine = 0; prev = b;
+        return 0;
     }
-    if(frf_tinyusb_mouse_packet_stats) {
-        uint32_t len=0,mode=0;
-        frf_tinyusb_mouse_packet_stats(&len,&mode);
-        *p++=' ';*p++=mode?'R':'B';p=osd_num(p,(int)(len%100u));
+    if (!mine) prev = b;                          /* a button held since before it opened is not a click in it */
+    mine = 1;
+    int x = osd_mx, y = osd_my, k = osd_pl_sx;
+    if (x < 0) { x = (int)disp_w / 2; y = (int)disp_h / 2; }
+    x += dx * k; y += dy * k;
+    x = x < 0 ? 0 : x > (int)disp_w - 2 ? (int)disp_w - 2 : x;
+    y = y < 0 ? 0 : y > (int)disp_h - 2 ? (int)disp_h - 2 : y;
+    osd_my = y; osd_mx = x;
+    unsigned edge = b ^ prev;
+    if (edge & 1) osd_mouse_note(b & 1 ? 1 : 2, x, y);
+    else if ((b & 1) && (dx || dy)) osd_mouse_note(4, x, y);
+    if (edge & b & 2) osd_mouse_note(3, x, y);
+    prev = b;
+    return 1;
+}
+/* core 0, outside the chipset's lock (aga_osd_run) */
+static void osd_mouse_run(void)
+{
+    static int grab_x, grab_y;
+    while (osd_mev_r != __atomic_load_n(&osd_mev_w, __ATOMIC_ACQUIRE)) {
+        unsigned r = osd_mev_r;
+        int what = osd_mev[r & 15].what, px = osd_mev[r & 15].x, py = osd_mev[r & 15].y;
+        __atomic_store_n(&osd_mev_r, r + 1, __ATOMIC_RELEASE);
+        if (!osd_open) continue;
+        int x = px - (int)osd_pl_x, y = py - (int)osd_pl_y;
+        x = x < 0 ? -1 : x / osd_pl_sx; y = y < 0 ? -1 : y / osd_pl_sy;
+        osd_by_pad = 0;
+        if (what == 1) {
+            osd_mouse_down(x, y);
+            grab_x = px - ((int)osd_pl_x - (int)(disp_w - osd_pl_w) / 2);
+            grab_y = py - ((int)osd_pl_y - (int)(disp_h - osd_pl_h) / 2);
+        } else if (what == 2) osd_mouse_up(x, y);
+        else if (what == 3) menu_leave();
+        else if (osd_press == G_TITLE) { osd_win_dx = px - grab_x; osd_win_dy = py - grab_y; }
+        else osd_mouse_drag(x, y);
     }
-    if(frf_tinyusb_mouse_identity_stats) {
-        uint32_t id=0,e=0;
-        static const char hex[]="0123456789ABCDEF";
-        frf_tinyusb_mouse_identity_stats(&id,&e);
-        *p++=' ';
-        for(int i=28;i>=0;i-=4){if(i==12)*p++=':';*p++=hex[(id>>i)&15u];}
-        *p++=' ';*p++='E';*p++=e?'1':'0';
-    }
-    *p = 0;
-    if (!t[0]) return;
-    uint32_t col = (hud_thr & 0x7) ? 0xFFFF4040u : (hud_thr & 0x8) ? 0xFFFFD040u : 0xFF60FF60u;
-    int w = osd_len(t) * OSD_CW, x = f->x0 + f->w - w - 10, y = f->y0 + 4;
-    osd_fill(f, x - 4, y - 2, w + 6, OSD_CH + 2, 0xFF000000u);
-    osd_text(f, x, y, t, col);
 }
 
-static void osd_draw(const struct osd_fb *f)
+/* aga_video_present, core 3: the monitor line into this Amiga frame */
+static void osd_into_frame(uint32_t *dst, int woven, const struct canvas *c, int right)
 {
-    const uint32_t bg = 0xFF101828u, frame = 0xFF8090B0u, label = 0xFFC0C8D8u,
-                   value = 0xFFFFD060u, hi_bg = 0xFF304878u, title = 0xFFFFFFFFu;
-    /* Scroll the longer RC10 OSD instead of drawing past a PAL game frame. */
-    int visible=OI_N;
-    int max_visible=(f->h-38)/OSD_CH-3;
-    if(max_visible<6)max_visible=6;
-    if(max_visible>13)max_visible=13;
-    if(visible>max_visible)visible=max_visible;
-    int first=osd_row>=visible ? osd_row-visible+1 : 0;
-    int w=32*OSD_CW+16,h=(visible+3)*OSD_CH+10;
-    int x=f->x0+(f->w-w)/2,y=f->y0+(f->h-h)/2;
-    if (x < f->x0) x = f->x0;
-    if (y < f->y0) y = f->y0;
-    osd_fill(f, x - 2, y - 2, w + 4, h + 4, frame);
-    osd_fill(f, x, y, w, h, bg);
-    osd_text(f,x+8,y+4,"FRF EMU68AGA SETTINGS",title);
-    if(first>0)osd_text(f,x+w-50,y+4,"UP",value);
-    if(first+visible<OI_N)osd_text(f,x+w-64,y+OSD_CH+4,"MORE",value);
-    int row = osd_row;
-    for(int j=0;j<visible;j++) {
-        int i=first+j;
-        int ly=y+4+(j+2)*OSD_CH;
-        char v[24];
-        if (i == row) osd_fill(f, x + 4, ly - 1, w - 8, OSD_CH, hi_bg);
-        osd_text(f, x + 8, ly, osd_label[i], label);
-        osd_value_text(i, v);
-        if (v[0]) {
-            int vx = x + w - 8 - osd_len(v) * OSD_CW;
-            osd_text(f, vx, ly, v, value);
-        }
-    }
-    /* The OSD is not a functional save-state implementation yet. Tell
-     * the user visibly instead of accepting Return and silently doing nothing. */
-    if(osd_ss_unavailable)
-        osd_text(f, x + 8, y + h - 10, "SAVE/LOAD NOT READY", value);
+    int sy = woven ? 2 : 1, vx = (int)crop_x, vy = (int)crop_y, vw = (int)crop_w, vh = (int)crop_h;
+    if (vw <= 0 || vh <= 0) { vx = vy = 0; vw = AGA_OUT_W; vh = AGA_OUT_H; }
+    int x = right ? vx + vw - c->w - 8 : vx + (vw - c->w) / 2, y = right ? vy + 4 : vy + (vh - c->h) / 2;
+    if (x + c->w > AGA_OUT_W) x = AGA_OUT_W - c->w;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (c->w > AGA_OUT_W) return;
+    for (int r = 0; r < c->h && y + r < AGA_OUT_H; r++)
+        cv_expand(c->px + r * c->w, c->w, dst + (size_t)(y + r) * (size_t)sy * AGA_OUT_W + x, AGA_OUT_W, 1, sy);
 }
-
-/* Allow overlay composition even without debug HUD enabled. */
-static int osd_enabled(void)
-{
-    return __atomic_load_n(&osd_open,__ATOMIC_ACQUIRE) ||
-           __atomic_load_n(&hud_on,__ATOMIC_ACQUIRE);
-}
-/* aga_video_present, core 3: menu i monitor preko ovog framea */
 static void osd_render(uint32_t *dst, int woven)
 {
-    if (hud_on) hud_sample();
-    else hud_fps_from = 0;
-    if (!osd_open && !hud_on) return;
-    if(osd_open && frf_osd_render_count++ < 3u)
-        kprintf("[FRF OSD] draw=%u fb=%p mode=%d\n",
-                frf_osd_render_count,dst,(int)osd_mode);
-    struct osd_fb f;
-    f.d = dst;
-    f.ry = woven ? 2 : 1;
-    f.rows = woven ? 2 * AGA_OUT_H : AGA_OUT_H;
-    f.x0 = (int)crop_x; f.y0 = (int)crop_y;
-    f.w = (int)crop_w;  f.h = (int)crop_h;
-    if (f.w <= 0 || f.h <= 0) { f.x0 = f.y0 = 0; f.w = AGA_OUT_W; f.h = AGA_OUT_H; }
-    if (hud_on) hud_draw(&f);
-    if (osd_open) osd_draw(&f);
+    static uint8_t ink[HUD_W * HUD_H] __attribute__((aligned(8)));
+    const struct canvas c = { ink, HUD_W, HUD_H };
+    if (!hud_on && !frf_paused) { hud_fps_from = 0; return; }
+    if (!osd_open) hud_sample();                /* else menu_layer_update did */
+    hud_draw(&c);
+    osd_into_frame(dst, woven, &c, 1);
+}
+/* RGB port only, HDMI black: there the menu goes into the frame itself */
+static void osd_render_menu(uint32_t *dst, int woven)
+{
+    const struct canvas c = { layer_ink, MW, MH };
+    osd_render(dst, woven);
+    if (!osd_open) return;
+    osd_draw(&c);
+    osd_into_frame(dst, woven, &c, 0);
 }
 
 /* ---- debug overlay --------------------------------------------------------
@@ -2627,6 +2722,62 @@ static int pv_check(void)
     return (vc & 1) && pv_vfp0 >= 1 && pv_vfp0 < 64 && dh >= -2 && dh <= 2 && vtotal > pv_vactive0;
 }
 
+/* ---- 50 or 60 Hz on HDMI (Pi 3) ------------------------------------------------
+ * 720p and 1080p have the same pixel clock at 50 and 60 Hz; the 60 Hz line is
+ * only shorter, by its horizontal front porch (CTA-861). So an NTSC Amiga gets
+ * 60 Hz by that porch, in the PixelValve and in the HDMI block, both while the
+ * HVS is well inside the picture, and the HDMI block's FIFO centred again as
+ * Linux's vc4_hdmi_recenter_fifo does. The AVI infoframe gets the mode's number
+ * (VIC). Any other mode is left alone. */
+#define HDMI_BASE 0xF2902000UL
+static volatile int rate_want = -1;             /* 1: 60 Hz, 0: as it was; -1 nothing to do */
+static int rate_60;
+void aga_video_rate(int hz60) { __atomic_store_n(&rate_want, hz60, __ATOMIC_RELEASE); }
+static void rate_vic(int from, int to)
+{
+    const uintptr_t cfg = HDMI_BASE + 0xa0, stat = HDMI_BASE + 0xa4, at = HDMI_BASE + 0x400 + 2 * 0x24;
+    uint32_t c = reg_rd(cfg), w1 = reg_rd(at + 4), w2 = reg_rd(at + 8);
+    if (!(c & 4u) || (int)(w2 & 0x7f) != from) return;          /* no AVI there, or another mode's */
+    uint64_t end = cnt_now() + cnt_freq() / 10;
+    reg_wr(cfg, c & ~4u);
+    while ((reg_rd(stat) & 4u) && cnt_now() < end) ;
+    reg_wr(at + 4, (w1 & ~0xffu) | ((w1 + (uint32_t)(from - to)) & 0xffu));
+    reg_wr(at + 8, (w2 & ~0x7fu) | (uint32_t)to);
+    reg_wr(cfg, c);
+}
+static void rate_service(void)                  /* core 3, once a frame */
+{
+    static const struct { uint16_t w, h, porch50, porch60; uint8_t vic50, vic60; } modes[2] = { { 1280, 720, 440, 110, 19, 4 }, { 1920, 1080, 528, 88, 31, 16 } };
+    int want = __atomic_exchange_n(&rate_want, -1, __ATOMIC_ACQ_REL);
+    if (want < 0 || want == rate_60) return;
+    rate_no = 0;
+    if (hvs_gen != 4) return;
+    uint32_t hb = reg_rd(PV_BASE + 0x10), hh = reg_rd(HDMI_BASE + 0xc8), vb = reg_rd(PV_BASE + PV_VERTB);
+    for (int i = 0; i < 2; i++) {
+        uint32_t is = want ? modes[i].porch50 : modes[i].porch60, to = want ? modes[i].porch60 : modes[i].porch50;
+        if ((hb & 0xffff) != modes[i].w || (vb & 0xffff) != modes[i].h || hb >> 16 != is || (hh & 0x3ff) != is) continue;
+        uint64_t end = cnt_now() + cnt_freq() / 20;
+        for (;;) {
+            uint32_t line = reg_rd(REG_DISPSTAT1) & 0xfff;
+            if (line > 100 && line + 200 < modes[i].h) break;
+            if (cnt_now() > end) { __atomic_store_n(&rate_want, want, __ATOMIC_RELEASE); return; }
+        }
+        reg_wr(PV_BASE + 0x10, to << 16 | (hb & 0xffff));
+        reg_wr(HDMI_BASE + 0xc8, (hh & ~0x3ffu) | to);
+        uint32_t ff = reg_rd(HDMI_BASE + 0x5c) & 0xefffu;
+        for (int k = 0; k < 2; k++) {
+            reg_wr(HDMI_BASE + 0x5c, ff & ~0x40u);
+            reg_wr(HDMI_BASE + 0x5c, ff | 0x40u);
+            for (uint64_t t = cnt_now() + cnt_freq() / 1000; cnt_now() < t; ) ;
+        }
+        rate_vic(want ? modes[i].vic50 : modes[i].vic60, want ? modes[i].vic60 : modes[i].vic50);
+        rate_60 = want;
+        hsync_reset(&hs);
+        kprintf("[HDMI] %ux%u at %d Hz\n", modes[i].w, modes[i].h, want ? 60 : 50);
+        return;
+    }
+    if (want) rate_no = "HDMI stays as it is: not 720p or 1080p at 50 Hz.";
+}
 static void hsync_report(int phase)
 {
     aga_diag_set(AGA_D_HDMI_SYNC, (uint32_t)(hsync_on ? 1 : 0) | (uint32_t)(pv_state == 1 ? 2 : pv_state < 0 ? 4 : 0)
@@ -2784,6 +2935,10 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
         __atomic_store_n(&frf_osd_native_video_active,0u,__ATOMIC_RELEASE);
         return;
     }
+    osd_watch();
+    rate_service();
+    if (rtgm_pending && !rtgm_settle()) return;     /* the HVS still walks the RTG menu's list */
+    if (__atomic_load_n(&frf_guest_pal_request,__ATOMIC_ACQUIRE) && !rtgm_release()) return;
     if (__atomic_exchange_n(&frf_guest_pal_request,0u,__ATOMIC_ACQ_REL)) {
 #if defined(FRF_VIRTUAL_AGA) && defined(FRF_RTG_HANDOFF)
         frf_rtg_handoff_guest_pal_reset(&frf_rtg_display);
@@ -2802,6 +2957,27 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
         aga_diag_log("[RTG] guest reset: forced native PAL, old P96 ownership revoked");
     }
 #if defined(FRF_VIRTUAL_AGA) && defined(FRF_RTG_HANDOFF)
+    /* The menu was asked for on an RTG screen that cannot carry it: the
+       Amiga's own picture has HDMI while it is open, and the RTG screen gets
+       it back afterwards. Who owns the display does not change by that. */
+    static int rgb_locked;
+    if (rgb_lock) osd_over_aga = 0;
+    if (osd_over_aga) {
+        const uintptr_t off = (uintptr_t)frame - (uintptr_t)fb_va;
+        if (rtgm_cur && !rtgm_release()) return;
+        if (osd_open && (uintptr_t)frame >= (uintptr_t)fb_va && off < 3u * FB_BYTES && off % FB_BYTES == 0) {
+            const int page = frame_woven ? 0 : (int)(off / FB_BYTES);
+            show_frame(fb_phys + (uintptr_t)page * FB_BYTES, 0);
+            fb_page = page;
+            __atomic_store_n(&frf_osd_native_video_active, 1u, __ATOMIC_RELEASE);
+            return;
+        }
+        if (osd_open) osd_set_open(0);
+        osd_over_aga = 0;
+        hide();
+        rtg_idle();
+        return;
+    }
     /* P96 VideoCore.card writes DISPLIST1 independently on the 68k.
        On a standalone Amiga our AGA core runs persistently; without this
        ownership check show_frame() can overwrite P96's list every 20 ms.
@@ -2809,7 +2985,21 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
        Check a *valid* external HVS list only; don't misread blank/floating
        display memory as ownership. */
     {
-        uint32_t live = reg_rd(REG_DISPLIST1);
+        const uintptr_t at = (uintptr_t)frame - (uintptr_t)fb_va;
+        if (rgb_lock && frame && (uintptr_t)frame >= (uintptr_t)fb_va && at < 3u * FB_BYTES && at % FB_BYTES == 0) {
+            if (rtgm_cur && !rtgm_release()) return;
+            __atomic_store_n(&frf_rtg_return_requested, 0u, __ATOMIC_RELEASE);
+            native_active = 1;                     /* show_frame() remembers the card's list meanwhile */
+            rgb_locked = 1;
+            goto rgb_picture;
+        }
+        if (rgb_locked) {                          /* let go: an RTG screen that was there comes back */
+            rgb_locked = 0;
+            if (!native_active) { hide(); rtg_idle(); return; }
+        }
+    }
+    {
+        uint32_t live = rtg_live();      /* Picasso96's list, also under the menu */
         int external = live != 0 && live != LIST_A && live != LIST_B &&
                        live != frf_rtg_display.boot_list &&
                        live < DL_RAM_WORDS - 0x70u && list_len(live) > 0;
@@ -2854,19 +3044,19 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
             int restored=frf_desktop_return_step(&frf_desktop,desktop,own,
                 context_native,vbr,copper,release && (desktop||saved_desktop));
             if(restored && (desktop||saved_desktop)) {
-                __atomic_store_n(&frf_osd_native_video_active,0u,__ATOMIC_RELEASE);
                 if(cur_list)aga_video_hide();
                 frf_rtg_display.rtg_owns=1;
                 frf_rtg_display.saw_native_off=!claim;
                 frf_rtg_display.prev_native=!!claim;
                 frf_claim.useful_run=0;
+                rtg_idle();
                 return;
             }
         }
         if(rtg) {
-            __atomic_store_n(&frf_osd_native_video_active,0u,__ATOMIC_RELEASE);
             if(!was && external)saved_list=live;
             if(cur_list)hide();
+            rtg_idle();
             return;
         }
         if(was)aga_diag_log("[RTG] native AGA display became active; HDMI reclaimed");
@@ -2887,6 +3077,14 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
         }
 
     }
+#endif
+#if defined(FRF_VIRTUAL_AGA) && defined(FRF_RTG_HANDOFF)
+    /* an Amiga picture is next: Picasso96 gets its own list back first */
+    if (rtgm_cur && ((native_active && !(aga_program_mode && aga_program_rtg_yield)) ||
+                     frf_rtg_display.force_pal_until_rtg || (ovl_on && aga_overlay_idle)) && !rtgm_release()) return;
+#endif
+#if defined(FRF_VIRTUAL_AGA) && defined(FRF_RTG_HANDOFF)
+rgb_picture:
 #endif
     calib_on = 0;      /* the sandbox has the pages now: a Position screen left up is over */
     if (crop_on) { crop_on = 0; apply_crop(); }   /* ...and a crop screen */
@@ -2935,7 +3133,7 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
            overlay is opt-in (agaboot OVERLAY ON, $5F01) for when a game
            hangs without ever drawing. */
 #ifdef FRF_VIRTUAL_AGA
-        if (!(ovl_on && aga_overlay_idle)) { hide(); return; }
+        if (!(ovl_on && aga_overlay_idle)) { hide(); rtg_idle(); return; }
 #else
         if (!(ovl_on && aga_sandbox_active && aga_overlay_idle)) { hide(); return; }
 #endif
@@ -2983,8 +3181,9 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
     crop_state();
     /* FRF RUN/P96 bridge: P96 owns HDMI temporarily, but the virtual AGA
        chipset and physical HAM6 stream continue without a sandbox teardown. */
-    if (aga_program_mode && aga_program_rtg_yield) {
+    if (aga_program_mode && aga_program_rtg_yield && !rgb_lock) {
         hide();
+        rtg_idle();
         fb_page = page;
         aga_rgbout_frame(rgb, rgb_pitch, frame_woven ? -1 : page);
         return;
@@ -2994,13 +3193,14 @@ void aga_video_present(const uint32_t *frame, int native_active, uint32_t vbr, u
          * never compose the OSD into their completed native framebuffer.
          * RGB output still receives the HUD/menu; HDMI stays black, as
          * explicitly requested by RGB-only video mode. */
-        if(osd_enabled())osd_render(dst,frame_woven);
+        osd_seen = 1;
+        osd_render_menu(dst,frame_woven);
         show_black();
         fb_page = page;
         aga_rgbout_frame(rgb, rgb_pitch, frame_woven ? -1 : page);
         return;
     }
-    show_frame(fb_phys + (uintptr_t)page * FB_BYTES, (ovl_on && !frame_woven) || osd_enabled());
+    show_frame(fb_phys + (uintptr_t)page * FB_BYTES, (ovl_on && !frame_woven) || hud_on || frf_paused);
     fb_page = page;
     {
         static uint32_t check_n;

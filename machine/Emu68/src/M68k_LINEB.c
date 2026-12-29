@@ -10,7 +10,10 @@
 #include "support.h"
 #include "M68k.h"
 #include "RegisterAllocator.h"
+
+extern struct M68KState *__m68k_state;
 #include "cache.h"
+#include "globals.h"
 
 static uint32_t EMIT_CMPA(struct TranslatorContext *ctx, uint16_t opcode) __attribute__((alias("EMIT_CMPA_reg")));
 static uint32_t EMIT_CMPA_reg(struct TranslatorContext *ctx, uint16_t opcode) __attribute__((alias("EMIT_CMPA_mem")));
@@ -34,6 +37,10 @@ static uint32_t EMIT_CMPA_ext(struct TranslatorContext *ctx, uint16_t opcode)
 
     EMIT_AdvancePC(ctx, 2 * (ext_words + 1));
     ctx->tc_M68kCodePtr += ext_words;
+
+    /* Flagovi ostaju u NZCV za granu koja slijedi */
+    if (M68K_LazyCC(ctx, LAZY_SUB, update_mask))
+        return 1;
 
     if (update_mask)
     {
@@ -96,6 +103,10 @@ static uint32_t EMIT_CMPM(struct TranslatorContext *ctx, uint16_t opcode)
     EMIT_AdvancePC(ctx, 2 * (ext_words + 1));
     ctx->tc_M68kCodePtr += ext_words;
 
+    /* Flagovi ostaju u NZCV za granu koja slijedi */
+    if (M68K_LazyCC(ctx, LAZY_SUB, update_mask))
+        return 1;
+
     if (update_mask)
     {
         uint8_t cc = RA_ModifyCC(ctx);
@@ -133,6 +144,30 @@ static uint32_t EMIT_CMP_ext(struct TranslatorContext *ctx, uint16_t opcode)
 
     EMIT_LoadFromEffectiveAddress(ctx, size, &src, opcode & 0x3f, &ext_words, 1, NULL);
 
+    /*
+                Bajt ili word compare čiji se samo Z čita: EOR i TST niskog
+                dijela daju isti Z bez pomaknutog comparea, koji je spor na A72. N, V
+                i C tada nisu compareovi, zato LAZY_Z.
+        */
+    if (size != 4 && update_mask == SR_Z && !(__m68k_state->JIT_CONTROL2 & JC2F_NO_LAZY_CC))
+    {
+        EMIT(ctx,
+            eor_reg(tmp, dst, src, LSL, 0),
+            tst_immed(tmp, size == 2 ? 16 : 8, 0)
+        );
+
+        RA_FreeARMRegister(ctx, tmp);
+        RA_FreeARMRegister(ctx, src);
+
+        EMIT_AdvancePC(ctx, 2 * (ext_words + 1));
+        ctx->tc_M68kCodePtr += ext_words;
+
+        if (!M68K_LazyCC(ctx, LAZY_Z, update_mask))
+            EMIT_LazyFlags(ctx, LAZY_Z, SR_Z);
+
+        return 1;
+    }
+
     switch(size)
     {
         case 4:
@@ -157,6 +192,10 @@ static uint32_t EMIT_CMP_ext(struct TranslatorContext *ctx, uint16_t opcode)
 
     EMIT_AdvancePC(ctx, 2 * (ext_words + 1));
     ctx->tc_M68kCodePtr += ext_words;
+
+    /* Flagovi ostaju u NZCV za granu koja slijedi */
+    if (M68K_LazyCC(ctx, LAZY_SUB, update_mask))
+        return 1;
 
     if (update_mask)
     {
@@ -389,8 +428,7 @@ uint32_t EMIT_lineB(struct TranslatorContext *ctx)
     {
         EMIT_FlushPC(ctx);
 
-        extern int debug_not_implemented;
-        if (debug_not_implemented)
+        if (globals.debug_not_implemented)
         {
             EMIT_InjectDebugString(ctx, "[JIT] opcode %04x at %08x not implemented\n", opcode, ctx->tc_M68kCodePtr - 1);
             EMIT(ctx, 

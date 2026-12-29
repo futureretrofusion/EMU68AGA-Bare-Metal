@@ -90,6 +90,9 @@ uint32_t tuh_midi_read_available(uint8_t idx);
 // the host hardware is busy or there is nothing in queue to send.
 uint32_t tuh_midi_write_flush(uint8_t idx);
 
+// Free bytes in the TX FIFO
+uint32_t tuh_midi_packet_write_room(uint8_t idx);
+
 //--------------------------------------------------------------------+
 // Packet API
 //--------------------------------------------------------------------+

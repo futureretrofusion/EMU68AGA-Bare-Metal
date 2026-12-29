@@ -306,6 +306,18 @@ void RA_FlushCC(struct TranslatorContext *ctx)
     mod_CC = 0;
 }
 
+/* SR kopija, njezin registar i je li se promijenila, kao jedna riječ: za dva puta grane */
+uint16_t RA_GetCCState(void)
+{
+    return reg_CC | (mod_CC << 8);
+}
+
+void RA_SetCCState(uint16_t state)
+{
+    reg_CC = state & 0xff;
+    mod_CC = state >> 8;
+}
+
 int RA_IsCCLoaded()
 {
     return (reg_CC != 0xff);

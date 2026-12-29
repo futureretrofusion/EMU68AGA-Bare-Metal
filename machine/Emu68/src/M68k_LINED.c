@@ -11,6 +11,7 @@
 #include "M68k.h"
 #include "RegisterAllocator.h"
 #include "cache.h"
+#include "globals.h"
 
 /* Line9 is one large ADDX/ADD/ADDA */
 
@@ -376,7 +377,8 @@ static uint32_t EMIT_ADDX_mem(struct TranslatorContext *ctx, uint16_t opcode)
     uint8_t size = (opcode >> 6) & 3;
     uint8_t update_mask = M68K_GetSRMask(ctx->tc_M68kCodePtr - 1);
 
-    uint8_t cc = RA_GetCC(ctx);
+    /* X, V i C idu ravno u SR kopiju ispod, trebali N ili Z ili ne */
+    uint8_t cc = (update_mask & SR_XVC) ? RA_ModifyCC(ctx) : RA_GetCC(ctx);
     if (size == 2) {
         uint8_t tmp = RA_AllocARMRegister(ctx);
 
@@ -705,8 +707,7 @@ uint32_t EMIT_lineD(struct TranslatorContext *ctx)
     {
         EMIT_FlushPC(ctx);
 
-        extern int debug_not_implemented;
-        if (debug_not_implemented)
+        if (globals.debug_not_implemented)
         {
             EMIT_InjectDebugString(ctx, "[JIT] opcode %04x at %08x not implemented\n", opcode, ctx->tc_M68kCodePtr - 1);
             EMIT(ctx, 

@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "tusb.h"
+#include "frf_usb_lend_shim.h"
 #include "class/hid/hid_host.h"
 #include "frf_r19_hid_descriptor.h"
 #include "frf_r27_220d.h"
@@ -29,6 +30,7 @@ struct pad_itf {
     uint32_t buttons_state;
     uint16_t published_joy;
     uint8_t published_fire, published_valid;
+    uint32_t up;                    /* buttons seen released */
 };
 static struct pad_itf pads[FRF_PAD_SLOTS];
 volatile uint8_t frf_r26_receiver_addr;
@@ -134,23 +136,36 @@ static struct pad_itf *find(uint8_t addr,uint8_t idx) {
 /* One physical USB address is one Amiga controller.
    A composite HID device may have independent direction and button
    interfaces; combine their states before publishing any guest register.
-   First distinct device -> port 2, second -> port 1. */
-static int frf_pad_device_port(uint8_t addr) {
-    uint8_t unique[2]={0,0};
-    unsigned count=0;
-    for(unsigned i=0;i<FRF_PAD_SLOTS;i++) {
-        const uint8_t a=pads[i].addr;
-        if(!a)continue;
-        bool exists=false;
-        for(unsigned j=0;j<count;j++)if(unique[j]==a)exists=true;
-        if(exists)continue;
-        if(count>=2u)break;
-        unique[count++]=a;
-    }
-    for(unsigned j=0;j<count;j++)
-        if(unique[j]==addr)return j==0u?1:0;
-    return -1;
+   */
+static uint16_t port_order[8];
+/* Every gamepad driver takes its port here. The first pad that sends input gets port 2, the next one port 1, and
+   when one is unplugged the others move up. key: USB address, plus (slot+1)<<8 for a pad behind a shared receiver. */
+int frf_pad_order_port(uint16_t key) {
+    return key && port_order[0]==key?1:key && port_order[1]==key?0:-1;
 }
+int frf_pad_order_claim(uint16_t key) {
+    unsigned n=0;
+    while(n<8u && port_order[n] && port_order[n]!=key)n++;
+    if(n<8u)port_order[n]=key;
+    return frf_pad_order_port(key);
+}
+static void frf_pad_publish_device(uint8_t addr);
+extern void frf_xpad_republish(void);
+void frf_pad_order_release(uint16_t key) {
+    unsigned n=0;
+    while(n<8u && port_order[n]!=key)n++;
+    if(!key || n==8u)return;
+    const bool shown=n<2u;
+    for(;n<7u;n++)port_order[n]=port_order[n+1u];
+    port_order[7]=0;
+    if(!shown)return;
+    for(int port=0;port<2;port++){ aga_virtual_joy_set(port,0,0); aga_virtual_pad_buttons(port,0); }
+    for(unsigned i=0;i<FRF_PAD_SLOTS;i++)
+        if(pads[i].addr && pads[i].published_valid)frf_pad_publish_device(pads[i].addr);
+    frf_xpad_republish();
+    { extern void frf_bt_republish(void); frf_bt_republish(); }
+}
+static int frf_pad_device_port(uint8_t addr) { return frf_pad_order_port(addr); }
 static void frf_pad_publish_device(uint8_t addr) {
     const int port=frf_pad_device_port(addr);
     if(port<0)return;
@@ -162,7 +177,9 @@ static void frf_pad_publish_device(uint8_t addr) {
         if(p->addr!=addr || !p->published_valid)continue;
         joy=frf_r33_merge_joy(joy,p->published_joy);
         fire|=p->published_fire!=0;
-        buttons|=p->buttons_state;
+        /* Port 1 is the mouse's: a pad whose report has a button down from the
+           start, and never up, would hold the left mouse button for good. */
+        buttons|=port==0?p->buttons_state&p->up:p->buttons_state;
     }
     /* Convert decoded physical-button bits through the external profile.
        With no valid profile, preserve verified R40a low-nibble Fire1. */
@@ -175,7 +192,9 @@ static void frf_pad_publish_report(struct pad_itf *p,uint16_t joy,
     p->published_joy=joy;
     p->published_fire=(uint8_t)(fire!=0);
     p->buttons_state=buttons;
+    p->up|=~buttons;
     p->published_valid=1u;
+    (void)frf_pad_order_claim(p->addr);
     frf_pad_publish_device(p->addr);
 }
 void frf_pad_port_snapshot(uint32_t out[4]) {
@@ -336,10 +355,6 @@ void frf_tinyusb_pad_unmount(uint8_t addr,uint8_t idx)
 {
     struct pad_itf *p=find(addr,idx);
     if(!p)return;
-    const int oldport=frf_pad_device_port(addr);
-    bool had_other=false;
-    for(unsigned i=0;i<FRF_PAD_SLOTS;i++)
-        if(pads[i].addr && pads[i].addr!=addr)had_other=true;
     if(p->report_is_common==5u && frf_r26_receiver_addr==addr &&
        frf_r26_receiver_idx==idx) {
         frf_r26_receiver_addr=0;
@@ -350,23 +365,14 @@ void frf_tinyusb_pad_unmount(uint8_t addr,uint8_t idx)
         frf_r32_receiver_addr=0;
     memset(p,0,sizeof(*p));
     if(active_pads)--active_pads;
-    /* Disconnect releases direction, CIA fire and both POTGOR buttons. */
-    if(oldport>=0){
-        aga_virtual_joy_set(oldport,0,0);
-        aga_virtual_pad_buttons(oldport,0);
-    }
     if(!active_pads)frf_r32_last_buttons=0;
-    for(unsigned i=0;i<FRF_PAD_SLOTS;i++){
-        if(pads[i].addr && pads[i].published_valid)
-            frf_pad_publish_device(pads[i].addr);
-    }
-    /* A second device may have moved from port 1 to port 2. */
-    if(oldport==1 && had_other && active_pads){
-        aga_virtual_joy_set(0,0,0);
-        aga_virtual_pad_buttons(0,0);
-    }
+    /* Direction, fire and both POT buttons are released; a second device moves up. */
+    bool more=false;
+    for(unsigned i=0;i<FRF_PAD_SLOTS;i++)if(pads[i].addr==addr)more=true;
+    if(!more)frf_pad_order_release(addr);
+    else frf_pad_publish_device(addr);
 }
-static void map_standard_report(const uint8_t *data)
+static void map_standard_report(struct pad_itf *p,const uint8_t *data)
 {
     /* TinyUSB standard gamepad wire layout:
        signed x,y,z,rz,rx,ry; 1-based hat (0=center,1..8 compass);
@@ -386,7 +392,7 @@ static void map_standard_report(const uint8_t *data)
                 (((left!=0)^(up!=0))?0x0100u:0u) |
                 (right?0x0002u:0u) |
                 (((right!=0)^(down!=0))?0x0001u:0u));
-    aga_virtual_joy_set(1,joy,(buttons&1u)!=0u);
+    frf_pad_publish_report(p,joy,(buttons&1u)!=0u,buttons);
 }
 /* Exact legacy USPi ShanWan 2563:0576 191-byte descriptor decoding:
  * report 01 [2 button bytes] [hat 0..8] [X,Y,Rx,Ry 0..255] [2 vendor].
@@ -595,7 +601,7 @@ void frf_tinyusb_pad_report(uint8_t addr,uint8_t idx,
     for(unsigned i=0;i<FRF_PAD_SLOTS;++i)
         if(pads[i].addr) {
             if(&pads[i]==p && p->report_is_common && len==11u)
-                map_standard_report(data);
+                map_standard_report(p,data);
             break;
         }
 }

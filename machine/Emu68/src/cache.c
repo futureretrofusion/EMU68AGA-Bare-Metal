@@ -40,12 +40,13 @@ union CacheLine
 #define GET_TAG(x)  ((x) & ~(CACHE_SET_COUNT * 16 - 1))
 
 #ifdef AGA_PISTORM
-/* in the sandbox, chip RAM is the virtual one in the Pi's own memory, written
-   through the abort handler's redirect or the MMU map, by the emulated
-   blitter and by disk DMA - never by the bus writes that invalidate lines
-   here. A stale line would keep feeding the translator, and CalcCRC32's unit
-   check, the old code. So while aga_glue.c publishes it, chip RAM is read
-   where it lives: always current, and no slower than a hit. */
+/* AGA-STORM: u sandboxu je chip RAM onaj virtualni u Pi-jevoj vlastitoj
+   memory, written through the abort handler's redirect or the MMU map, by
+   the emulated blitter and by disk DMA - never by the bus writes that
+   invalidate lines here. A line kept from before a rewrite would go on
+   feeding the translator, and CalcCRC32's check of a unit, the old code. So
+   while aga_glue.c publishes it, chip RAM is read where it lives: always
+   current, and no slower than a hit. */
 extern uint8_t * volatile aga_code_chip;
 extern volatile uint32_t aga_code_chip_size;
 #define AGA_CODE_DIRECT(type, address) do { \
@@ -425,6 +426,28 @@ uint64_t cache_read_64(enum CacheType type, uint32_t address)
     D(kprintf("[CACHE]   => %016lx\n", data));
 
     return data;
+}
+
+/* AGA-STORM: kod kakav je sada u memoriji, mimo emuliranog instruction cachea. Za PowerPCev
+      prevodilac: on radi na drugoj jezgri, a IC nema lock protiv 68kove. */
+uint32_t cache_peek_code_32(uint32_t address)
+{
+    if (address < 0x01000000)
+        AGA_CODE_DIRECT(uint32_t, address);
+    return *(volatile uint32_t *)(uintptr_t)address;
+}
+
+/* ... i provjera PowerPC unita, čija je dužina višekratnik 4 */
+uint32_t cache_peek_code_crc(uint32_t start, uint32_t end)
+{
+    extern uint32_t CalcCRC32(void *_start, void *_end);
+    uint32_t crc = 0xffffffff;
+
+    if (start > 0x01000000)
+        return CalcCRC32((void *)(uintptr_t)start, (void *)(uintptr_t)end);
+    for (; start < end; start += 4)
+        __asm__ volatile("crc32w %w0, %w0, %w1":"=r"(crc):"r"(cache_peek_code_32(start)),"0"(crc));
+    return crc;
 }
 
 uint32_t cache_read_32(enum CacheType type, uint32_t address)

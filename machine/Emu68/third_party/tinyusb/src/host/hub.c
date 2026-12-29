@@ -376,8 +376,10 @@ static void hub_scan_next(uintptr_t hub_param) {
   }
   const uint8_t port = h->initial_scan_port;
   if (!hub_port_get_status(daddr, port, NULL, hub_scan_status, port)) {
-    // A busy/failed EP0 transaction must not leave hub config incomplete.
-    hub_scan_finish(daddr);
+    // Control transfers of other devices have the queue: try this port again shortly instead of leaving the
+    // remaining ports unscanned. Without a timer slot, finish as before.
+    --h->initial_scan_port;
+    if (!usbh_defer_func_ms_async(10, hub_scan_next, daddr)) hub_scan_finish(daddr);
   }
 }
 static void hub_scan_status(tuh_xfer_t* xfer) {
@@ -410,6 +412,23 @@ static void hub_scan_cleared(tuh_xfer_t* xfer) {
   if (xfer->result == XFER_RESULT_SUCCESS && (xfer->user_data & 0x100u))
     hub_scan_attach(daddr, port);
   hub_scan_next(daddr);
+}
+
+// A hub reports plugging and unplugging only through its status endpoint. Should a request for it ever fail to be
+// queued, that hub would stay deaf: look twice a second, and queue it again after three seconds without one.
+extern bool frf_usbh_enumerating(void);
+void frf_hub_watch(uint32_t now) {
+  static uint32_t next;
+  static uint8_t idle[CFG_TUH_HUB];
+  if ((int32_t)(now - next) < 0) return;
+  next = now + 500u;
+  const bool enumerating = frf_usbh_enumerating();
+  for (uint8_t i = 0; i < CFG_TUH_HUB; i++) {
+    const uint8_t daddr = (uint8_t)(CFG_TUH_DEVICE_MAX + 1u + i);
+    const hub_interface_t* h = get_hub_itf(daddr);
+    if (!h->ep_in || !h->status_bytes || enumerating || usbh_edpt_busy(daddr, h->ep_in)) idle[i] = 0;
+    else if (++idle[i] >= 6u) { idle[i] = 0; (void) hub_edpt_status_xfer(daddr); }
+  }
 }
 
 //--------------------------------------------------------------------+

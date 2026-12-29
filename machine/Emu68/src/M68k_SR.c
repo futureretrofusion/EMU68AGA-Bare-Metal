@@ -197,7 +197,7 @@ int M68K_GetLineFLength(uint16_t *insn_stream)
     {
         length = 3;
     }
-    /* Privatna data cache range operacija (CINV/CPUSH, SCOPE == 00): dvije riječi */
+    /* Private data cache range op (CINV/CPUSH, SCOPE == 00): two words */
     else if ((opcode & 0xff00) == 0xf400 && (opcode & 0x0018) == 0 && (opcode & 0x00c0) == 0x40)
     {
         length = 2;
@@ -890,6 +890,142 @@ static SR_Check SRCheck[16] = {
 
 extern struct M68KState *__m68k_state;
 
+/*
+        Flagovi maske koje kod od p dalje čita prije nego ih postavi. Na uvjetnoj grani ide oba puta, toliko duboko koliko je gnijezdo; na bilo čemu drugom gdje
+        scan stane, svi još otvoreni flagovi računaju se kao pročitani.
+*/
+static uint8_t sr_path(uint16_t *p, uint8_t mask, uint32_t depth, uint32_t max, int nest);
+
+static uint8_t sr_branch(uint16_t *p, uint8_t mask, uint32_t depth, uint32_t max, int nest)
+{
+    const uint16_t op = cache_read_16(ICACHE, (uint32_t)(uintptr_t)p);
+
+    if (nest <= 0 || (__m68k_state->JIT_CONTROL2 & JC2F_NO_LAZY_CC))
+        return mask;
+
+    if ((op & 0xf000) == 0x6000)
+    {
+        int32_t off = (int8_t)(op & 0xff);
+        uint16_t *next = p + 1;
+
+        if ((op & 0xff) == 0)
+        {
+            off = (int16_t)cache_read_16(ICACHE, (uint32_t)(uintptr_t)&p[1]);
+            next += 1;
+        }
+        else if ((op & 0xff) == 0xff)
+        {
+            off = (int32_t)(((uint32_t)cache_read_16(ICACHE, (uint32_t)(uintptr_t)&p[1]) << 16) |
+                            cache_read_16(ICACHE, (uint32_t)(uintptr_t)&p[2]));
+            next += 2;
+        }
+
+        uint16_t *const target = p + 1 + (off >> 1);
+
+        /* BRA i BSR idu jednim putem */
+        if ((op & 0x0e00) == 0)
+            return sr_path(target, mask, depth, max, nest - 1);
+
+        return (mask & (SRCheck[6](op) >> 16)) |
+               sr_path(target, mask, depth, max, nest - 1) |
+               sr_path(next, mask, depth, max, nest - 1);
+    }
+
+    if ((op & 0xf0f8) == 0x50c8)
+    {
+        const int32_t off = (int16_t)cache_read_16(ICACHE, (uint32_t)(uintptr_t)&p[1]);
+
+        return (mask & (SRCheck[5](op) >> 16)) |
+               sr_path(p + 1 + (off >> 1), mask, depth, max, nest - 1) |
+               sr_path(p + 2, mask, depth, max, nest - 1);
+    }
+
+    return mask;
+}
+
+static uint8_t sr_path(uint16_t *p, uint8_t mask, uint32_t depth, uint32_t max, int nest)
+{
+    uint8_t needed = 0;
+
+    while (mask && depth < max)
+    {
+        depth++;
+
+        if (M68K_IsBranch(p))
+            return needed | sr_branch(p, mask, depth, max, nest);
+
+        const uint16_t op = cache_read_16(ICACHE, (uint32_t)(uintptr_t)p);
+        const uint32_t flags = SRCheck[op >> 12](op);
+        const uint8_t sets = flags & 0x1f;
+        const uint8_t needs = (flags >> 16) & 0x1f;
+
+        needed |= mask & needs;
+        mask &= ~sets;
+
+        if ((mask & needs) == mask)
+            break;
+
+        p += M68K_GetINSNLength(p);
+    }
+
+    return mask | needed;
+}
+
+/*
+        Dva puta uvjetne grane na bcc: flagovi maske koje njezina meta i
+        instrukcija nakon nje još trebaju. 0 ako takve grane nema, ili je izvan scana.
+*/
+int M68K_GetBccSplit(uint16_t *bcc, uint8_t mask, uint8_t *taken, uint8_t *fall)
+{
+    uint32_t max_depth = (__m68k_state->JIT_CONTROL2 >> JC2B_CCR_SCAN_DEPTH) & JC2_CCR_SCAN_MASK;
+    uint16_t *next = bcc + 1;
+
+#if EMU68_CCR_BREAK_AT_UNIT_END
+    extern uint32_t insn_count;
+    uint32_t depth = (__m68k_state->JIT_CONTROL >> JCCB_INSN_DEPTH) & JCCB_INSN_DEPTH_MASK;
+
+    if (depth == 0)
+        depth = JCCB_INSN_DEPTH_MASK + 1;
+
+    uint32_t remaining = depth - insn_count - 1;
+
+    if (remaining > 256)
+        remaining = 0;
+    if (max_depth > remaining)
+        max_depth = remaining;
+#endif
+
+    if (max_depth < 2)
+        return 0;
+
+    const uint16_t op = cache_read_16(ICACHE, (uint32_t)(uintptr_t)bcc);
+
+    if ((op & 0xf000) != 0x6000 || (op & 0x0e00) == 0)
+        return 0;
+
+    int32_t off = (int8_t)(op & 0xff);
+
+    if ((op & 0xff) == 0)
+    {
+        off = (int16_t)cache_read_16(ICACHE, (uint32_t)(uintptr_t)&bcc[1]);
+        next = bcc + 2;
+    }
+    else if ((op & 0xff) == 0xff)
+    {
+        off = (int32_t)(((uint32_t)cache_read_16(ICACHE, (uint32_t)(uintptr_t)&bcc[1]) << 16) |
+                        cache_read_16(ICACHE, (uint32_t)(uintptr_t)&bcc[2]));
+        next = bcc + 3;
+    }
+
+    if (off & 1)
+        return 0;
+
+    *taken = sr_path(bcc + 1 + (off >> 1), mask, 2, max_depth, 2);
+    *fall = sr_path(next, mask, 2, max_depth, 2);
+
+    return 1;
+}
+
 /* Get the mask of status flags changed by the instruction specified by the opcode */
 uint8_t M68K_GetSRMask(uint16_t *insn_stream)
 {
@@ -1005,7 +1141,10 @@ uint8_t M68K_GetSRMask(uint16_t *insn_stream)
 
                     /* If instruction is a branch break the scan */
                     if (M68K_IsBranch(insn_stream))
+                    {
+                        mask1 = sr_branch(insn_stream, mask1, scan_depth, max_scan_depth, 2);
                         break;
+                    }
 
                     /* Get opcode */
                     opcode = cache_read_16(ICACHE, (uint32_t)(uintptr_t)insn_stream);
@@ -1042,7 +1181,10 @@ uint8_t M68K_GetSRMask(uint16_t *insn_stream)
 
                     /* If instruction is a branch break the scan */
                     if (M68K_IsBranch(insn_stream_2))
+                    {
+                        mask2 = sr_branch(insn_stream_2, mask2, scan_depth, max_scan_depth, 2);
                         break;
+                    }
 
                     /* Get opcode */
                     opcode = cache_read_16(ICACHE, (uint32_t)(uintptr_t)insn_stream_2);
@@ -1097,7 +1239,10 @@ uint8_t M68K_GetSRMask(uint16_t *insn_stream)
 
                     /* If instruction is a branch break the scan */
                     if (M68K_IsBranch(insn_stream))
+                    {
+                        mask1 = sr_branch(insn_stream, mask1, scan_depth, max_scan_depth, 2);
                         break;
+                    }
 
                     /* Get opcode */
                     opcode = cache_read_16(ICACHE, (uint32_t)(uintptr_t)insn_stream);
@@ -1132,7 +1277,10 @@ uint8_t M68K_GetSRMask(uint16_t *insn_stream)
 
                     /* If instruction is a branch break the scan */
                     if (M68K_IsBranch(insn_stream_2))
+                    {
+                        mask2 = sr_branch(insn_stream_2, mask2, scan_depth, max_scan_depth, 2);
                         break;
+                    }
 
                     /* Get opcode */
                     opcode = cache_read_16(ICACHE, (uint32_t)(uintptr_t)insn_stream_2);

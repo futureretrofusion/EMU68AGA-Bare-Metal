@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.14.0)
-project(Emu68 VERSION 1.1.0)
-set(PROJECT_VERSION 1.1.0-beta.1)
+project(Emu68 VERSION 26.0.0)
+set(PROJECT_VERSION 26.0)
 
 #set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
 include(ExternalProject)
@@ -9,7 +9,7 @@ set(PPC_ROM_HEADER ${CMAKE_BINARY_DIR}/include/ppc_rom.h)
 
 # ppc_rom needs the ppc cross compiler and only ppc-enable ever uses it, so
 # let the build skip it and drop in an empty stub ROM instead.
-option(EMU68_SKIP_PPC_ROM "Do not build the PowerPC ROM (use an empty stub)" OFF)
+option(EMU68_SKIP_PPC_ROM "26.0 brings the PowerPC ROM along (src/boards/ppc_rom.h)" ON)
 option(EMU68_SKIP_FIRMWARE "Do not download Raspberry Pi firmware files" OFF)
 set(AGA_PISTORM "" CACHE PATH "Path to the AGA-PISTORM repository (enables the virtual AGA chipset)")
 option(FRF_VIRTUAL_AGA "Standalone virtual AGA Amiga: no physical PiStorm/Amiga bus" OFF)
@@ -45,6 +45,10 @@ endif()
 if(FRF_USB_NATIVE_DWC2 AND NOT FRF_USB_HOST)
     message(FATAL_ERROR "FRF_USB_NATIVE_DWC2 requires FRF_USB_HOST=ON")
 endif()
+option(FRF_PPC_TRIAL "Standalone: the PowerPC JIT on core 2, HDMI sound upkeep on core 1" ON)
+if(FRF_PPC_TRIAL)
+    add_compile_definitions(FRF_PPC_TRIAL)
+endif()
 option(FRF_RTG_HANDOFF "Respect external Picasso96 HVS display list in standalone AGA" OFF)
 
 if(NOT EMU68_SKIP_PPC_ROM)
@@ -78,10 +82,11 @@ get_git_sha(GIT_SHA)
 set(CMAKE_C_EXTENSIONS ON)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_C_STANDARD 23)
+set(CMAKE_C_EXTENSIONS ON)
 
 set(CONTEXT_RESERVE_FLAGS 
         "-ffixed-q19 -ffixed-v19 -ffixed-d19 -ffixed-q20 -ffixed-v20 \
-         -ffixed-d20 -ffixed-q21 -ffixed-v21 -ffixed-d21 -ffixed-v22 \
+         -ffixed-d20 -ffixed-q21 -ffixed-v21 -ffixed-d21 -ffixed-v22 -ffixed-q22 -ffixed-q23 -ffixed-q24 -ffixed-q25 -ffixed-q26 \
          -ffixed-d22 -ffixed-v23 -ffixed-d23 -ffixed-v24 -ffixed-d24 \
          -ffixed-v25 -ffixed-d25 -ffixed-v26 -ffixed-d26")
 
@@ -122,6 +127,8 @@ set(BASE_FILES
     src/md5.c
     src/disasm.c
     src/findtoken.c
+    src/globals.c
+    src/address_space.c
     src/cache.c
 )
 
@@ -146,6 +153,8 @@ set(EMU68_FILES
     src/M68k_ExceptionEntry.c
     src/M68k_CC.c
     src/ExecutionLoop.c
+    src/frf_kick.c
+    src/frf_usb_owner.c
     src/TranslatorContext.cpp
     src/PPC_Translator.cpp
     src/PPC_ExecutionLoop.cpp
@@ -218,6 +227,27 @@ set_source_files_properties(src/ExecutionLoop.c PROPERTIES COMPILE_FLAGS
     "${M68K_FIXED_REGS} ${CONTEXT_RESERVE_FLAGS}")
 
 
+# Emu68's interpreter (1_1_wip), works on the 68k registers where they live
+set(FRF_INTERP_FILES
+    src/M68k_Interpreter.cpp
+    src/M68k_INT_LINE0.cpp
+    src/M68k_INT_LINE4.cpp
+    src/M68k_INT_LINE5.cpp
+    src/M68k_INT_LINE6.cpp
+    src/M68k_INT_LINE7.cpp
+    src/M68k_INT_LINE8.cpp
+    src/M68k_INT_LINE9.cpp
+    src/M68k_INT_LINEA.cpp
+    src/M68k_INT_LINEB.cpp
+    src/M68k_INT_LINEC.cpp
+    src/M68k_INT_LINED.cpp
+    src/M68k_INT_LINEE.cpp
+    src/M68k_INT_LINEF.cpp
+    src/M68k_INT_MOVE.cpp
+)
+set_source_files_properties(${FRF_INTERP_FILES} PROPERTIES COMPILE_FLAGS
+    "-O2 -w -fpermissive ${M68K_FIXED_REGS} ${CONTEXT_RESERVE_FLAGS}")
+
 # TODO: PPC need a check which regs need really to be saved here...
 set_source_files_properties(src/PPC_Translator.cpp PROPERTIES COMPILE_FLAGS 
     "-fcall-used-x4 -fcall-used-x5 -fcall-used-x6 -fcall-used-x7 -fcall-used-x8 \
@@ -251,7 +281,11 @@ set_source_files_properties(src/aarch64/vectors.c PROPERTIES COMPILE_FLAGS
 if (${TARGET} IN_LIST SUPPORTED_TARGETS)
     message("-- Selected target machine: ${TARGET}")
     if(${TARGET} STREQUAL "raspi64")
-        list(APPEND TARGET_FILES src/raspi/start_rpi64.c)
+        if(FRF_PI4_XHCI_HID)
+            list(APPEND TARGET_FILES src/raspi/start_rpi64_pi4.c)
+        else()
+            list(APPEND TARGET_FILES src/raspi/start_rpi64.c)
+        endif()
         list(APPEND TARGET_FILES src/raspi/support_rpi.c)
         list(APPEND TARGET_FILES src/raspi/topaz.c)
         if(NOT EMU68_SKIP_FIRMWARE)
@@ -343,11 +377,22 @@ if (CMAKE_COMPILER_IS_GNUCC AND CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL 1
     add_compile_options(-mno-outline-atomics)
 endif()
 
+# GCC 14 and later: the early-ra pass hands out v19-v26 although they are -ffixed. The 68k and the PowerPC live there.
+include(CheckCCompilerFlag)
+check_c_compiler_flag(-mearly-ra=none HAVE_MEARLY_RA)
+if(HAVE_MEARLY_RA)
+    add_compile_options(-mearly-ra=none)
+endif()
+# Called between two PowerPC units, whose FPRs 29-31 are v29-v31: no SIMD at all in here
+set_property(SOURCE src/LRUCache.cpp APPEND PROPERTY COMPILE_OPTIONS -mgeneral-regs-only)
+set_property(SOURCE src/PPC_ExecutionLoop.cpp APPEND PROPERTY COMPILE_OPTIONS -fno-tree-vectorize)
+
 add_executable(Emu68.elf
     ${ARCH_FILES}
     ${TARGET_FILES}
     ${BASE_FILES}
     ${EMU68_FILES}
+    ${FRF_INTERP_FILES}
 )
 
 if(FRF_RTG_HANDOFF)
@@ -420,9 +465,11 @@ if(FRF_USB_HOST)
                 ${CMAKE_SOURCE_DIR}/src/frf_usb/native/frf_native_keyboard.c
                 ${CMAKE_SOURCE_DIR}/src/frf_usb/tinyusb/frf_tinyusb_host.c
                 ${CMAKE_SOURCE_DIR}/src/frf_usb/tinyusb/frf_ua700.c
+                ${CMAKE_SOURCE_DIR}/src/frf_usb/frf_usb_serial_midi.c
                 ${CMAKE_SOURCE_DIR}/src/frf_usb/tinyusb/frf_usb_packet_capture.c
                 ${CMAKE_SOURCE_DIR}/src/frf_usb/tinyusb/frf_tinyusb_msc_bridge.c
                 ${CMAKE_SOURCE_DIR}/src/frf_usb/tinyusb/frf_tinyusb_pad.c
+                ${CMAKE_SOURCE_DIR}/src/frf_usb/tinyusb/frf_usb_lend.c
                 ${CMAKE_SOURCE_DIR}/src/frf_usb/frf_joymap.c
                 ${CMAKE_SOURCE_DIR}/src/frf_usb/tinyusb/frf_r19_hid_descriptor.c
                 ${CMAKE_SOURCE_DIR}/src/frf_usb/tinyusb/frf_r20_hardware_profile.c
@@ -435,6 +482,11 @@ if(FRF_USB_HOST)
                 ${FRF_TUSB}/class/hid/hid_host.c
                 ${FRF_TUSB}/class/msc/msc_host.c
                 ${FRF_TUSB}/class/midi/midi_host.c
+                ${FRF_TUSB}/class/cdc/cdc_host.c
+                ${CMAKE_SOURCE_DIR}/src/frf_usb/tinyusb/frf_greaseweazle.c
+                ${CMAKE_SOURCE_DIR}/src/frf_bt/frf_bt.c
+                ${CMAKE_SOURCE_DIR}/src/frf_bt/frf_btcrypto.c
+                ${CMAKE_SOURCE_DIR}/src/frf_usb/tinyusb/frf_files.c
                 ${FRF_TUSB}/portable/synopsys/dwc2/hcd_dwc2.c
                 ${FRF_TUSB}/portable/synopsys/dwc2/dwc2_common.c)
             if(FRF_PI3_LAN9514_PROBE)
@@ -452,7 +504,7 @@ if(FRF_USB_HOST)
             endif()
             foreach(FRF_TINYUSB_SRC tusb.c common/tusb_fifo.c host/usbh.c
                     host/hub.c class/hid/hid_host.c class/msc/msc_host.c
-                    class/midi/midi_host.c
+                    class/midi/midi_host.c class/cdc/cdc_host.c
                     portable/synopsys/dwc2/hcd_dwc2.c
                     portable/synopsys/dwc2/dwc2_common.c)
                 set_property(SOURCE ${FRF_TUSB}/${FRF_TINYUSB_SRC} APPEND PROPERTY
@@ -511,6 +563,123 @@ if(FRF_USB_HOST)
     endif()
 endif()
 
+# R76: restore Pi4 native VL805 host on CPU1 without the older Pi3 USB gate.
+# Not enabled for Pi3 and does not touch the known-good R75 source tree.
+option(FRF_PI4_MOUSE_DIAG "Pi4 R113 diagnostic: show raw wireless mouse packets + emulated POTGOR on HDMI" OFF)
+option(FRF_PI4_MOUSE_REPORT_PROTOCOL_EXPERIMENTAL "Pi4 descriptor-gated report mode for wheel mice; private hardware test only" OFF)
+option(FRF_PI4_SAFE_VL805_NOTIFY "Pi4 R125 bounded firmware notification and native USB takeover diagnostics (R115 baseline)" OFF)
+if(FRF_PI4_SAFE_VL805_NOTIFY AND (NOT FRF_PI4_XHCI_HID OR NOT FRF_PI4_USB_MASS_RO))
+    message(FATAL_ERROR "R125 firmware handoff diagnostic requires native Pi4 xHCI HID and MSC")
+endif()
+option(FRF_PI4_USB_MASS_RO "Pi4 xHCI boot-present read-only MSC + Z2 usbmass.device mailbox" OFF)
+option(FRF_PI4_USB_MASS_RW "Pi4 staged WRITE10 test; requires matching usbmass.device v0.5" OFF)
+# R166B: RDB writes require an additional opt-in beyond WRITE10. Keeping
+# this explicit avoids the silent regression when a source-level #if is
+# enabled in a prior build only through an external CFLAGS override.
+option(FRF_PI4_RDB_WRITE_EXPERIMENTAL "Pi4 RDSK-verified USB RDB writes (private test; existing media only)" OFF)
+option(FRF_PI4_USB_MASS_MULTI "R133 multi-slot and multi-LUN USB BOT; read-only secondary AmigaOS units" OFF)
+option(FRF_PI4_NATIVE_HOTPLUG_PROBE "R134 CPU1 hub-link monitoring, no reset or re-enumeration yet" OFF)
+option(FRF_PI4_NATIVE_HOTPLUG_REENUM "R135 ARM-only selective single-HID slot rebuild after USB reconnect" OFF)
+option(FRF_PI4_NATIVE_HOTPLUG_EXTERNAL "R136 native per-port reconnect under cascaded USB2 hubs" OFF)
+if(FRF_PI4_USB_MASS_MULTI AND NOT FRF_PI4_USB_MASS_RO)
+    message(FATAL_ERROR "R133 multi-MSC requires Pi4 USB mass transport")
+endif()
+if(FRF_PI4_USB_MASS_RW AND NOT FRF_PI4_USB_MASS_RO)
+    message(FATAL_ERROR "Pi4 WRITE10 requires Pi4 USB mass transport")
+endif()
+if(FRF_PI4_RDB_WRITE_EXPERIMENTAL AND
+   (NOT FRF_PI4_USB_MASS_RW OR NOT FRF_PI4_USB_MASS_MULTI))
+    message(FATAL_ERROR "RDB WRITE requires both USB mass WRITE10 and multi-LUN")
+endif()
+option(FRF_PI4_XHCI_HID "Pi4 standalone VL805 xHCI native HID worker" OFF)
+option(FRF_RELEASE_QUIET "FRF Pi4 release: no USB debug HUD or UART logs" OFF)
+option(FRF_BOOT_POST "Pi4 compact on-splash boot POST (no guest overlay)" OFF)
+if(FRF_BOOT_POST)
+    target_compile_definitions(Emu68.elf PRIVATE FRF_BOOT_POST=1)
+endif()
+if(FRF_RELEASE_QUIET)
+    target_compile_definitions(Emu68.elf PRIVATE FRF_RELEASE_QUIET=1)
+endif()
+option(FRF_PI4_BT_PROBE "Experimental Pi4 Bluetooth identification, no pairing" OFF)
+if(FRF_PI4_BT_PROBE)
+    if(NOT FRF_PI4_XHCI_HID OR NOT FRF_RELEASE_QUIET OR AGA_PI3)
+        message(FATAL_ERROR "Bluetooth probe requires quiet native Pi4 USB build")
+    endif()
+    target_sources(Emu68.elf PRIVATE
+        ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_bt_hci.c
+        ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_bt_probe.c
+        ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_bt_hw.c)
+    target_compile_definitions(Emu68.elf PRIVATE FRF_PI4_BT_PROBE=1)
+endif()
+if(FRF_PI4_USB_MASS_RO AND (NOT FRF_PI4_XHCI_HID OR FRF_USB_HOST OR AGA_PI3))
+    message(FATAL_ERROR "Pi4 R111 USB mass requires native Pi4 xHCI and forbids Pi3 DWC2")
+endif()
+if(FRF_PI4_XHCI_HID)
+    if(AGA_PI3 OR FRF_USB_HOST OR NOT "${TARGET}" STREQUAL "raspi64")
+        message(FATAL_ERROR "R76 xHCI only supports Pi4 virtual AGA, without Pi3 DWC2")
+    endif()
+    target_sources(Emu68.elf PRIVATE
+        ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_xhci_probe.c
+        ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_xhci_host.c
+        ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_xhci_compat.c
+        ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_xhci_hid.c
+        ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_native_usb_input.c
+        ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_native_usb_pad.c
+        ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_pi4_start_keys.c
+        ${CMAKE_SOURCE_DIR}/src/frf_usb/native/frf_native_keyboard.c
+        ${CMAKE_SOURCE_DIR}/src/frf_usb/tinyusb/frf_files.c
+        ${CMAKE_SOURCE_DIR}/src/frf_usb/frf_usb_serial_midi.c
+        ${CMAKE_SOURCE_DIR}/src/frf_timebase.c)
+    # ARM-native HID hotplug is independent of USB storage / R133 MSC.
+    if(FRF_PI4_NATIVE_HOTPLUG_EXTERNAL)
+        target_compile_definitions(Emu68.elf PRIVATE
+            FRF_PI4_NATIVE_HOTPLUG_PROBE=1 FRF_PI4_NATIVE_HOTPLUG_REENUM=1
+            FRF_PI4_NATIVE_HOTPLUG_EXTERNAL=1)
+    elseif(FRF_PI4_NATIVE_HOTPLUG_REENUM)
+        target_compile_definitions(Emu68.elf PRIVATE
+            FRF_PI4_NATIVE_HOTPLUG_PROBE=1 FRF_PI4_NATIVE_HOTPLUG_REENUM=1)
+    elseif(FRF_PI4_NATIVE_HOTPLUG_PROBE)
+        target_compile_definitions(Emu68.elf PRIVATE FRF_PI4_NATIVE_HOTPLUG_PROBE=1)
+    endif()
+    if(FRF_PI4_USB_MASS_RO)
+        target_sources(Emu68.elf PRIVATE
+            ${CMAKE_SOURCE_DIR}/src/frf_usb/frf_usb_mass_board.c)
+        if(FRF_PI4_USB_MASS_MULTI)
+            target_sources(Emu68.elf PRIVATE ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_pi4_usb_mass_multi.c)
+            target_compile_definitions(Emu68.elf PRIVATE FRF_PI4_USB_MASS_MULTI=1)
+        else()
+            message(FATAL_ERROR "The menu needs FRF_PI4_USB_MASS_MULTI")
+        endif()
+        target_include_directories(Emu68.elf PRIVATE ${CMAKE_SOURCE_DIR}/src/frf_usb)
+        target_compile_definitions(Emu68.elf PRIVATE FRF_PI4_USB_MASS_RO=1)
+        if(FRF_PI4_USB_MASS_RW)
+            target_compile_definitions(Emu68.elf PRIVATE FRF_PI4_USB_MASS_RW=1)
+        endif()
+        if(FRF_PI4_RDB_WRITE_EXPERIMENTAL)
+            target_compile_definitions(Emu68.elf PRIVATE FRF_PI4_RDB_WRITE_EXPERIMENTAL=1)
+        endif()
+    endif()
+    target_include_directories(Emu68.elf PRIVATE ${CMAKE_SOURCE_DIR}/include/frf_xhci ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/frf_usb ${CMAKE_SOURCE_DIR}/src/frf_usb/native ${CMAKE_SOURCE_DIR}/src/frf_usb/tinyusb)
+    target_compile_definitions(Emu68.elf PRIVATE FRF_PI4_XHCI_HID=1)
+    if(FRF_PI4_MOUSE_REPORT_PROTOCOL_EXPERIMENTAL)
+        target_compile_definitions(Emu68.elf PRIVATE FRF_PI4_MOUSE_REPORT_PROTOCOL_EXPERIMENTAL=1)
+    endif()
+    if(FRF_VIRTUAL_AGA)
+        target_sources(Emu68.elf PRIVATE ${CMAKE_SOURCE_DIR}/src/raspi/frf_pi4_splash.c)
+        set_source_files_properties(${CMAKE_SOURCE_DIR}/src/raspi/frf_pi4_splash.c PROPERTIES
+            COMPILE_DEFINITIONS "FRF_PI4_SPLASH_PATH=\"${CMAKE_SOURCE_DIR}/include/logo/frf_pi4_splash.rgb565\""
+            OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/include/logo/frf_pi4_splash.rgb565")
+        target_compile_definitions(Emu68.elf PRIVATE FRF_PI4_CIRCUIT_SPLASH=1)
+    endif()
+
+    if(FRF_PI4_MOUSE_DIAG)
+        target_compile_definitions(Emu68.elf PRIVATE FRF_PI4_USB_HUD=1 FRF_PI4_MOUSE_DIAG=1)
+    endif()
+    if(FRF_PI4_SAFE_VL805_NOTIFY)
+        target_compile_definitions(Emu68.elf PRIVATE FRF_PI4_SAFE_VL805_NOTIFY=1)
+    endif()
+endif()
+
 # AGA-PISTORM: virtual AGA chipset core + glue
 if(AGA_PISTORM)
     file(GLOB AGA_CORE_SRC ${AGA_PISTORM}/core/src/*.c)
@@ -520,12 +689,12 @@ if(AGA_PISTORM)
     if(FRF_VIRTUAL_AGA)
         target_compile_definitions(Emu68.elf PRIVATE FRF_VIRTUAL_AGA=1)
     endif()
-    option(FRF_SNAP_DEV_CAPTURE "Opt-in standalone read-only snapshot diagnostic" OFF)
+    option(FRF_SNAP_DEV_CAPTURE "Save states of a running WHDLoad game (standalone only)" OFF)
     if(FRF_SNAP_DEV_CAPTURE)
         if(NOT FRF_VIRTUAL_AGA)
             message(FATAL_ERROR "Snapshot diagnostic requires standalone virtual AGA")
         endif()
-        set_property(SOURCE src/ExecutionLoop.c src/aarch64/vectors.c
+        set_property(SOURCE src/ExecutionLoop.c src/aarch64/vectors.c src/aarch64/mmu.c
             ${AGA_PISTORM}/arm/aga_glue.c ${AGA_PISTORM}/arm/aga_hvs.c APPEND PROPERTY COMPILE_DEFINITIONS FRF_SNAP_DEV_CAPTURE=1)
     endif()
     # AGA_DIAG: the per-trap counters. Do NOT try to pass this as
@@ -608,6 +777,9 @@ if(EXISTS "${FRF_PI3_VERSION_FILE}")
     set(FRF_PI3_VERSION_NUMBER "${CMAKE_MATCH_1}")
     set(FRF_PI3_RC_NUMBER "${CMAKE_MATCH_2}")
     set(FRF_PI3_VERSION_TEXT "${FRF_PI3_VERSION_NUMBER}-Pi3 ${FRF_PI3_RC_NUMBER}")
+    if(FRF_PI4_XHCI_HID)                        # one source and one number for both boards
+        string(REPLACE "-Pi3" "-Pi4" FRF_PI3_VERSION_TEXT "${FRF_PI3_VERSION_TEXT}")
+    endif()
     configure_file(include/frf_pi3_build_version.h.in
                    include/frf_pi3_build_version.h @ONLY)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS

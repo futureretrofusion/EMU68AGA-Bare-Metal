@@ -17,6 +17,23 @@ extern "C" {
 #include <stdint.h>
 #include <stddef.h>
 
+#ifdef __cplusplus
+/* AGA-STORM: PowerPCev prevodilac (C++) radi na drugoj jezgri istodobno s 68kovim
+      i koristi iste encodere. S jednim host_flags za oba, upis odande između
+      M68k_CC.c-ova dva čitanja za jednu granu dao je B.cond koji je bio patchiran kao TBZ. */
+extern "C" uint8_t ppc_host_flags;
+#define host_flags ppc_host_flags
+#endif
+
+/* Execute barriers on the host. The JIT encoders below return instructions. */
+static inline void dsb(void) {
+    __asm__ volatile ("dsb sy");
+}
+
+static inline void dmb(void) {
+    __asm__ volatile ("dmb sy");
+}
+
 #define _(ctx, ...) EMIT(ctx, __VA_ARGS__)
 
 #define EMIT(ctx, ...)                                                                \
@@ -35,11 +52,6 @@ extern "C" {
 
 #define WZR 31
 #define XZR 31
-
-/* Context pointer is stored in TPIDRRO_EL0 */
-/* SR is stored in TPIDR_EL0 */
-/* last_PC is stored in TPIDR_EL1 */
-
 
 #define A64_CC_EQ 0x00 /* Z=1 */
 #define A64_CC_NE 0x01 /* Z=0 */
@@ -74,30 +86,6 @@ extern "C" {
 #define ARM_CC_LE 0x0d /* Z == 1 || N != V */
 #define ARM_CC_AL 0x0e /* Always */
 #define ARM_CC_NV 0x0f /* Always */
-
-#define MMU_NG          0x800
-#define MMU_ACCESS      0x400
-#define MMU_ISHARE      0x300
-#define MMU_OSHARE      0x200
-#define MMU_READ_ONLY   0x080
-#define MMU_ALLOW_EL0   0x040
-#define MMU_NS          0x020
-#define MMU_ATTR(x)     (((x) & 7) << 2)
-#define MMU_DIR         0x003
-#define MMU_PAGE        0x001
-
-#define ATTR_DEVICE_nGnRnE  0x00
-#define ATTR_DEVICE_nGnRE   0x04
-#define ATTR_NOCACHE        0x44
-#define ATTR_CACHED         0xff
-#define ATTR_WRTHROUGH      0xbb
-
-/* Keep MMU_ATTR_ENTRIES and following MMU_ATTR_x in sync!!!! */
-#define MMU_ATTR_ENTRIES ((ATTR_CACHED << 8) | (ATTR_DEVICE_nGnRE) | (ATTR_NOCACHE << 16) | (ATTR_WRTHROUGH << 24))
-#define MMU_ATTR_CACHED         MMU_ATTR(1)
-#define MMU_ATTR_DEVICE         MMU_ATTR(0)
-#define MMU_ATTR_UNCACHED       MMU_ATTR(2)
-#define MMU_ATTR_WRITETHROUGH   MMU_ATTR(3)
 
 #define SP      31  /* 31 encodes SP base, or */
 #define ZR      31  /* Zero register, depending on usage */
@@ -166,8 +154,8 @@ __constexpr uint32_t cbz(uint8_t rt, uint32_t offset19) { ASSERT_REG(rt); return
 __constexpr uint32_t cbz_64(uint8_t rt, uint32_t offset19) { ASSERT_OFFSET(offset19, 0x7ffff); ASSERT_REG(rt); return I32(0xb4000000 | ((offset19 & 0x7ffff) << 5) | (rt & 31)); }
 __constexpr uint32_t ret() { return I32(0xd65f0000 | (30 << 5));}
 __constexpr uint32_t ret_reg(uint8_t rt) { ASSERT_REG(rt); return I32(0xd65f0000 | ((rt & 31) << 5));}
-__constexpr uint32_t tbnz(uint8_t rt, uint8_t bit, uint16_t offset) { ASSERT_OFFSET(offset, 0x3fff); ASSERT_REG(rt); return I32(bit & 32 ? 0xb7000000 : 0x37000000 | ((bit & 31) << 19) | ((offset & 0x3fff) << 5) | (rt & 31)); }
-__constexpr uint32_t tbz(uint8_t rt, uint8_t bit, uint16_t offset) { ASSERT_OFFSET(offset, 0x3fff); ASSERT_REG(rt); return I32(bit & 32 ? 0xb6000000 : 0x36000000 | ((bit & 31) << 19) | ((offset & 0x3fff) << 5) | (rt & 31)); }
+__constexpr uint32_t tbnz(uint8_t rt, uint8_t bit, uint16_t offset) { ASSERT_OFFSET(offset, 0x3fff); ASSERT_REG(rt); return I32((bit & 32 ? 0xb7000000 : 0x37000000) | ((bit & 31) << 19) | ((offset & 0x3fff) << 5) | (rt & 31)); }
+__constexpr uint32_t tbz(uint8_t rt, uint8_t bit, uint16_t offset) { ASSERT_OFFSET(offset, 0x3fff); ASSERT_REG(rt); return I32((bit & 32 ? 0xb6000000 : 0x36000000) | ((bit & 31) << 19) | ((offset & 0x3fff) << 5) | (rt & 31)); }
 __constexpr uint32_t bx_lr() { return ret(); }
 
 /* Few registers accessible by mrs/msr */
@@ -205,6 +193,7 @@ __constexpr uint32_t dc_civac(uint8_t rt) { ASSERT_REG(rt); return sys(rt, 3, 7,
 __constexpr uint32_t dc_cvac(uint8_t rt) { ASSERT_REG(rt); return sys(rt, 3, 7, 10, 1); }
 __constexpr uint32_t dc_zva(uint8_t rt) { ASSERT_REG(rt); return sys(rt, 3, 7, 4, 1); }
 __constexpr uint32_t dsb_sy() { return I32(0xd5033f9f); }
+__constexpr uint32_t dsb_ishst() { return I32(0xd5033a9f); }
 __constexpr uint32_t isb() { return I32(0xd5033fdf); }
 __constexpr uint32_t dmb_ish() { return I32(0xd5033bbf); }
 __constexpr uint32_t dmb_sy() { return I32(0xd5033fbf); }
@@ -370,7 +359,7 @@ __constexpr uint32_t cmn_immed_lsl12(uint8_t rn, uint16_t imm12) { ASSERT_REG(rn
 __constexpr uint32_t cmn64_immed_lsl12(uint8_t rn, uint16_t imm12) { ASSERT_REG(rn); return adds64_immed_lsl12(31, rn, imm12); }
 __constexpr uint32_t and_immed(uint8_t rd, uint8_t rn, uint8_t width, uint8_t ror) { ASSERT_REG(rn); ASSERT_REG(rd); return I32(0x12000000 | (rd & 31) | ((rn & 31) << 5) | (((width - 1) & 0x3f) << 10) | ((ror & 0x3f) << 16)); }
 __constexpr uint32_t and64_immed(uint8_t rd, uint8_t rn, uint8_t width, uint8_t ror, uint8_t n) { ASSERT_REG(rn); ASSERT_REG(rd); return I32(0x92000000 | (n ? (1 << 22) : 0) | (rd & 31) | ((rn & 31) << 5) | (((width - 1) & 0x3f) << 10) | ((ror & 0x3f) << 16)); }
-__constexpr uint32_t bic_immed(uint8_t rd, uint8_t rn, uint8_t width, uint8_t ror) { ASSERT_REG(rn); ASSERT_REG(rd); return and_immed(rd, rn, 32 - width, ror - width); }
+__constexpr uint32_t bic_immed(uint8_t rd, uint8_t rn, uint8_t width, uint8_t ror) { ASSERT_REG(rn); ASSERT_REG(rd); return and_immed(rd, rn, 32 - width, (ror - width) & 31); }
 __constexpr uint32_t bic64_immed(uint8_t rd, uint8_t rn, uint8_t width, uint8_t ror, uint8_t n) { ASSERT_REG(rn); ASSERT_REG(rd); return and64_immed(rd, rn, 64 - width, ror - width, n); }
 __constexpr uint32_t ands_immed(uint8_t rd, uint8_t rn, uint8_t width, uint8_t ror) { RESET_FLAGS(); ASSERT_REG(rn); ASSERT_REG(rd); return I32(0x72000000 | (rd & 31) | ((rn & 31) << 5) | (((width - 1) & 0x3f) << 10) | ((ror & 0x3f) << 16)); }
 __constexpr uint32_t ands64_immed(uint8_t rd, uint8_t rn, uint8_t width, uint8_t ror, uint8_t n) { RESET_FLAGS(); ASSERT_REG(rn); ASSERT_REG(rd); return I32(0xf2000000 | (n ? (1 << 22) : 0) | (rd & 31) | ((rn & 31) << 5) | (((width - 1) & 0x3f) << 10) | ((ror & 0x3f) << 16)); }
@@ -453,6 +442,7 @@ __constexpr uint32_t cmp_reg(uint8_t rn, uint8_t rm, shift_t shift, uint8_t amou
 __constexpr uint32_t cmp64_reg(uint8_t rn, uint8_t rm, shift_t shift, uint8_t amount) { return subs64_reg(31, rn, rm, shift, amount); }
 __constexpr uint32_t ccmp_reg(uint8_t rn, uint8_t rm, uint8_t alt_cc, uint8_t cond) { RESET_FLAGS(); ASSERT_REG(rn); ASSERT_REG(rm); return I32(0x7a400000 | ((rn & 31) << 5) | ((rm & 31) << 16) | ((cond & 15) << 12) | (alt_cc & 15)); }
 __constexpr uint32_t ccmp64_reg(uint8_t rn, uint8_t rm, uint8_t alt_cc, uint8_t cond) { RESET_FLAGS(); ASSERT_REG(rn); ASSERT_REG(rm); return I32(0xfa400000 | ((rn & 31) << 5) | ((rm & 31) << 16) | ((cond & 15) << 12) | (alt_cc & 15)); }
+__constexpr uint32_t ccmp_immed(uint8_t rn, uint8_t imm5, uint8_t alt_cc, uint8_t cond) { RESET_FLAGS(); ASSERT_REG(rn); return I32(0x7a400800 | ((rn & 31) << 5) | ((imm5 & 31) << 16) | ((cond & 15) << 12) | (alt_cc & 15)); }
 __constexpr uint32_t ccmn_reg(uint8_t rn, uint8_t rm, uint8_t alt_cc, uint8_t cond) { RESET_FLAGS(); ASSERT_REG(rn); ASSERT_REG(rm); return I32(0x3a400000 | ((rn & 31) << 5) | ((rm & 31) << 16) | ((cond & 15) << 12) | (alt_cc & 15)); }
 __constexpr uint32_t ccmn64_reg(uint8_t rn, uint8_t rm, uint8_t alt_cc, uint8_t cond) { RESET_FLAGS(); ASSERT_REG(rn); ASSERT_REG(rm); return I32(0xba400000 | ((rn & 31) << 5) | ((rm & 31) << 16) | ((cond & 15) << 12) | (alt_cc & 15)); }
 __constexpr uint32_t neg_reg(uint8_t rd, uint8_t rm, shift_t shift, uint8_t amount) { return sub_reg(rd, 31, rm, shift, amount); }
@@ -495,7 +485,7 @@ __constexpr uint32_t ngcs64(uint8_t rd, uint8_t rm) { return sbcs64(rd, 31, rm);
 /* Data processing: conditional select */
 
 __constexpr uint32_t csel(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t cond) { ASSERT_REG(rd); ASSERT_REG(rn); ASSERT_REG(rm); return I32(0x1a800000 | (rd & 31) | ((rn & 31) << 5) | ((rm & 31) << 16) | ((cond & 15) << 12)); }
-__constexpr uint32_t csel64(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t cond) { ASSERT_REG(rd); ASSERT_REG(rn); ASSERT_REG(rm); return I32(0x9a800000 | (rd & 31) | ((rn & 31) << 5) | ((rm & 31) << 6) | ((cond & 15) << 12)); }
+__constexpr uint32_t csel64(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t cond) { ASSERT_REG(rd); ASSERT_REG(rn); ASSERT_REG(rm); return I32(0x9a800000 | (rd & 31) | ((rn & 31) << 5) | ((rm & 31) << 16) | ((cond & 15) << 12)); }
 __constexpr uint32_t csinc(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t cond) { ASSERT_REG(rd); ASSERT_REG(rn); ASSERT_REG(rm); return I32(0x1a800400 | (rd & 31) | ((rn & 31) << 5) | ((rm & 31) << 16) | ((cond & 15) << 12)); }
 __constexpr uint32_t csinc64(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t cond) { ASSERT_REG(rd); ASSERT_REG(rn); ASSERT_REG(rm); return I32(0x9a800400 | (rd & 31) | ((rn & 31) << 5) | ((rm & 31) << 16) | ((cond & 15) << 12)); }
 __constexpr uint32_t csinv(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t cond) { ASSERT_REG(rd); ASSERT_REG(rn); ASSERT_REG(rm); return I32(0x5a800000 | (rd & 31) | ((rn & 31) << 5) | ((rm & 31) << 16) | ((cond & 15) << 12)); }
@@ -593,6 +583,7 @@ __constexpr uint32_t fcmpzs(uint8_t v_src) { RESET_FLAGS(); return INSN_TO_LE(0x
 __constexpr uint32_t fcpyd(uint8_t v_dst, uint8_t v_src) { return I32(0x1e604000 | (v_dst & 31) | ((v_src & 31) << 5)); }
 __constexpr uint32_t fcvtds(uint8_t d_dst, uint8_t s_src) { return I32(0x1e22c000 | (d_dst & 31) | ((s_src & 31) << 5)); }
 __constexpr uint32_t fcvtsd(uint8_t s_dst, uint8_t d_src) { return I32(0x1e624000 | (s_dst & 31) | ((d_src & 31) << 5)); }
+__constexpr uint32_t fcseld(uint8_t v_dst, uint8_t v_n, uint8_t v_m, uint8_t cond) { return I32(0x1e600c00 | (v_dst & 31) | ((v_n & 31) << 5) | ((cond & 15) << 12) | ((v_m & 31) << 16)); }
 __constexpr uint32_t fdivd(uint8_t v_dst, uint8_t v_dividend, uint8_t v_divisor) { return I32(0x1e601800 | (v_dst & 31) | ((v_dividend & 31) << 5) | ((v_divisor & 31) << 16)); }
 __constexpr uint32_t fldd(uint8_t v_dst, uint8_t base, int16_t offset9) { return I32(0xfc400000 | ((base & 31) << 5) | (v_dst & 31) | ((offset9 & 0x1ff) << 12)); }
 __constexpr uint32_t fldd_preindex(uint8_t v_dst, uint8_t base, int16_t offset9) { return I32(0xfc400c00 | ((base & 31) << 5) | (v_dst & 31) | ((offset9 & 0x1ff) << 12)); }
@@ -608,9 +599,15 @@ __constexpr uint32_t fldq(uint8_t v_dst, uint8_t base, int16_t offset9) { return
 __constexpr uint32_t fldq_pimm(uint8_t v_dst, uint8_t base, uint16_t offset12) { return I32(0x3dc00000 | ((base & 31) << 5) | (v_dst & 31) | ((offset12 & 0xfff) << 10)); }
 __constexpr uint32_t fmaddd(uint8_t v_dst, uint8_t v_n, uint8_t v_m, uint8_t v_a) { return I32(0x1f400000 | ((v_n & 31) << 5) | ((v_a & 31) << 10) | ((v_m & 31) << 16) | (v_dst & 31)); }
 __constexpr uint32_t fmadds(uint8_t v_dst, uint8_t v_n, uint8_t v_m, uint8_t v_a) { return I32(0x1f000000 | ((v_n & 31) << 5) | ((v_a & 31) << 10) | ((v_m & 31) << 16) | (v_dst & 31)); }
+__constexpr uint32_t fnmsubd(uint8_t v_dst, uint8_t v_n, uint8_t v_m, uint8_t v_a) { return I32(0x1f608000 | ((v_n & 31) << 5) | ((v_a & 31) << 10) | ((v_m & 31) << 16) | (v_dst & 31)); }
 
 __constexpr uint32_t fldd_pcrel(uint8_t v_dst, int32_t imm19) { return I32(0x5c000000 | (v_dst & 31) | ((imm19 & 0x7ffff) << 5)); }
 __constexpr uint32_t flds_pcrel(uint8_t v_dst, int32_t imm19) { return I32(0x1c000000 | (v_dst & 31) | ((imm19 & 0x7ffff) << 5)); }
+/* Load/store of four 32-bit elements, one register or four consecutive registers */
+__constexpr uint32_t ld1_4s(uint8_t v_dst, uint8_t base) { return I32(0x4c407800 | ((base & 31) << 5) | (v_dst & 31)); }
+__constexpr uint32_t ld1_4s_x4_postindex(uint8_t v_dst, uint8_t base) { return I32(0x4cdf2800 | ((base & 31) << 5) | (v_dst & 31)); }
+__constexpr uint32_t st1_4s(uint8_t v_src, uint8_t base) { return I32(0x4c007800 | ((base & 31) << 5) | (v_src & 31)); }
+__constexpr uint32_t st1_4s_x4_postindex(uint8_t v_src, uint8_t base) { return I32(0x4c9f2800 | ((base & 31) << 5) | (v_src & 31)); }
 __constexpr uint32_t fldq_pcrel(uint8_t v_dst, int32_t imm19) { return I32(0x9c000000 | (v_dst & 31) | ((imm19 & 0x7ffff) << 5)); }
 
 enum TS { TS_B = 1, TS_H = 2, TS_S = 4, TS_D = 8 };
@@ -622,9 +619,12 @@ __constexpr uint32_t fmdlr(uint8_t v_dst, uint8_t src) { return mov_reg_to_simd(
 __constexpr uint32_t fmdxr(uint8_t v_dst, uint8_t src) { return mov_reg_to_simd(v_dst, TS_D, 0, src); }
 __constexpr uint32_t fmrs(uint8_t dst, uint8_t v_src) { return mov_simd_to_reg(dst, v_src, TS_S, 0); }
 __constexpr uint32_t fmov_from_reg(uint8_t v_dst, uint8_t src) { return I32(0x9e670000 | (v_dst & 31) | ((src & 31) << 5)); }
+__constexpr uint32_t fmov_to_reg(uint8_t dst, uint8_t v_src) { return I32(0x9e660000 | (dst & 31) | ((v_src & 31) << 5)); }
 
 __constexpr uint32_t fmuld(uint8_t v_dst, uint8_t v_first, uint8_t v_second) { return I32(0x1e600800 | (v_dst & 31) | ((v_first & 31) << 5) | ((v_second & 31) << 16)); }
 __constexpr uint32_t fnegd(uint8_t v_dst, uint8_t v_src) { return I32(0x1e614000 | (v_dst & 31) | ((v_src & 31) << 5)); }
+__constexpr uint32_t frsqrted(uint8_t v_dst, uint8_t v_src) { return I32(0x7ee1d800 | (v_dst & 31) | ((v_src & 31) << 5)); }
+__constexpr uint32_t frsqrtsd(uint8_t v_dst, uint8_t v_first, uint8_t v_second) { return I32(0x5ee0fc00 | (v_dst & 31) | ((v_first & 31) << 5) | ((v_second & 31) << 16)); }
 __constexpr uint32_t fsqrtd(uint8_t v_dst, uint8_t v_src) { return I32(0x1e61c000 | (v_dst & 31) | ((v_src & 31) << 5)); }
 __constexpr uint32_t fsubd(uint8_t v_dst, uint8_t v_first, uint8_t v_second) { return I32(0x1e603800 | (v_dst & 31) | ((v_first & 31) << 5) | ((v_second & 31) << 16)); }
 
@@ -635,7 +635,7 @@ __constexpr uint32_t fstd_pimm(uint8_t v_dst, uint8_t base, uint16_t offset12) {
 __constexpr uint32_t fsts_preindex(uint8_t v_dst, uint8_t base, int16_t offset9) { return I32(0xbc000c00 | ((base & 31) << 5) | (v_dst & 31) | ((offset9 & 0x1ff) << 12)); }
 __constexpr uint32_t fsts_postindex(uint8_t v_dst, uint8_t base, int16_t offset9) { return I32(0xbc000400 | ((base & 31) << 5) | (v_dst & 31) | ((offset9 & 0x1ff) << 12)); }
 __constexpr uint32_t fsts(uint8_t v_dst, uint8_t base, int16_t offset9) { return I32(0xbc000000 | ((base & 31) << 5) | (v_dst & 31) | ((offset9 & 0x1ff) << 12)); }
-__constexpr uint32_t fsts_regoffset(uint8_t v_dst, uint8_t base, uint8_t rm, uint8_t option, uint8_t amount) { return I32(0xbc000800 | ((base & 31) << 5) | (v_dst & 31) | ((rm & 31) << 16) | ((option & 7) << 13) | (amount ? (1 << 12) : 0)); }
+__constexpr uint32_t fsts_regoffset(uint8_t v_dst, uint8_t base, uint8_t rm, uint8_t option, uint8_t amount) { return I32(0xbc200800 | ((base & 31) << 5) | (v_dst & 31) | ((rm & 31) << 16) | ((option & 7) << 13) | (amount ? (1 << 12) : 0)); }
 __constexpr uint32_t fsts_pimm(uint8_t v_dst, uint8_t base, uint16_t offset12) { return I32(0xbd000000 | ((base & 31) << 5) | (v_dst & 31) | ((offset12 & 0xfff) << 10)); }
 __constexpr uint32_t fstq_preindex(uint8_t v_dst, uint8_t base, int16_t offset9) { return I32(0x3c800c00 | ((base & 31) << 5) | (v_dst & 31) | ((offset9 & 0x1ff) << 12)); }
 __constexpr uint32_t fstq_postindex(uint8_t v_dst, uint8_t base, int16_t offset9) { return I32(0x3c800400 | ((base & 31) << 5) | (v_dst & 31) | ((offset9 & 0x1ff) << 12)); }
@@ -665,6 +665,7 @@ __constexpr uint32_t fcvtzs_Dto32(uint8_t dst, uint8_t v_src) { return fcvtzs(ds
 __constexpr uint32_t fcvtzs_Dto64(uint8_t dst, uint8_t v_src) { return fcvtzs(dst, v_src, 1, 1); }
 
 __constexpr uint32_t frint64x(uint8_t v_dst, uint8_t v_src) { return I32(0x1e67c000 | (v_dst & 31) | ((v_src & 31) << 5)); }
+__constexpr uint32_t frintxd(uint8_t v_dst, uint8_t v_src) { return I32(0x1e674000 | (v_dst & 31) | ((v_src & 31) << 5)); }
 __constexpr uint32_t frint64z(uint8_t v_dst, uint8_t v_src) { return I32(0x1e65c000 | (v_dst & 31) | ((v_src & 31) << 5)); }
 
 __constexpr uint32_t vadd_2d(uint8_t v_dst, uint8_t v_rn, uint8_t v_rm) { return I32(0x4ee08400 | (v_dst & 31) | ((v_rn & 31) << 5) | ((v_rm & 31) << 16)); }
@@ -1490,5 +1491,8 @@ uint32_t number_to_mask(uint32_t number);
 #ifdef __cplusplus
 }
 #endif
+
+
+/* upstream 1_1_wip, za PowerPC JIT */
 
 #endif /* _A64_H */

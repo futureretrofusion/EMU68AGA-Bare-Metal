@@ -53,6 +53,12 @@ void aga_set_log(aga_t *a, void (*log)(void *user, const char *msg), void *user)
 /* --------------------------------------------------------------------------
  * životni ciklus
  * ------------------------------------------------------------------------ */
+/* Alice, the ECS Agnus 8372A, the OCS one: what VPOSR says they are */
+static inline uint32_t agnus_id(const aga_t *a, uint32_t ntsc)
+{
+    static const uint16_t pal[3] = { VPOSR_ID_AGA_PAL, 0x2000, 0x0000 };
+    return pal[a->cfg.machine] | (ntsc ? 0x1000u : 0u);
+}
 aga_t *aga_create(uint8_t *chipram, uint32_t chipram_size, const aga_config_t *cfg)
 {
     aga_t *a = (aga_t *)calloc(1, sizeof *a);
@@ -191,7 +197,7 @@ void aga_reset(aga_t *a)
     void (*log)(void *, const char *) = a->log;
     void *log_user = a->log_user;
     disk_t *dsk = a->dsk;
-    int ecs = a->pf.ecs_mode, ecs_forced = a->pf.ecs_forced;    /* chipset personality: see below */
+    int ecs = a->pf.ecs_mode || a->cfg.machine, ecs_forced = a->pf.ecs_forced || a->cfg.machine;    /* chipset personality: see below */
     int nohold = a->blt.no_hold; /* a test switch set before the entry that resets the chipset */
     uint32_t *fb0 = a->fb[0], *fb1 = a->fb[1], *fb2 = a->fb[2];
     int fbx = a->fb_external, fbc = a->fb_count;
@@ -340,7 +346,7 @@ uint16_t aga_custom_rget(aga_t *a, uint32_t reg)
         /* The ID is the chip's PAL/NTSC strap, whatever BEAMCON0 has made of
            it: a PAL Alice switched to NTSC still reads $23, an NTSC one $33
            (WinUAE sets the bit from its NTSC setting, not from BEAMCON0) */
-        uint16_t v = (a->ntsc_strap ? VPOSR_ID_AGA_NTSC : VPOSR_ID_AGA_PAL);
+        uint16_t v = agnus_id(a, a->ntsc_strap);
         v |= (a->lof ? 0x8000 : 0);
         v |= a->lol ? VPOSR_LOL : 0;
         v |= (a->vpos >> 8) & 7;
@@ -368,6 +374,7 @@ uint16_t aga_custom_rget(aga_t *a, uint32_t reg)
     case INTREQR:  return a->intreq & 0x7FFF;
     case DENISEID:
 #ifdef FRF_VIRTUAL_AGA
+        if (a->cfg.machine) return a->cfg.machine == 1 ? 0xfffcu : 0xffffu;
         return a->pf.ecs_mode ? 0xffffu : DENISEID_LISA;
 #else
         return DENISEID_LISA;
@@ -542,6 +549,7 @@ void aga_custom_wput(aga_t *a, uint32_t reg, uint16_t v)
         if (a->hooks.ext_write) a->hooks.ext_write(a->hooks.user, reg, v);
         break;
     case BEAMCON0:
+        if (a->cfg.machine == 2) break;          /* OCS has none */
         a->bc0_log[a->bc0_log_head & 7] =
             (uint32_t)v | (a->cop.in_move ? 0x10000u : 0)
             | ((uint32_t)(a->frame & 0x7FFF) << 17);
@@ -921,7 +929,7 @@ uint32_t aga_beam_value(const aga_t *a, uint32_t bw, uint32_t reg, int size, uin
         }
         if (vpos >= maxv) vpos %= maxv;
     }
-    uint16_t vposr  = (uint16_t)(((bw & (1u << 11)) ? VPOSR_ID_AGA_NTSC : VPOSR_ID_AGA_PAL)
+    uint16_t vposr  = (uint16_t)(agnus_id(a, bw & (1u << 11))
                                  | (lof ? 0x8000 : 0) | (lol ? VPOSR_LOL : 0) | ((vpos >> 8) & 7));
     uint16_t vhposr = (uint16_t)(((vpos & 0xFF) << 8) | (hpos & 0xFF));
     uint16_t w = ((reg & 0x1FE) == VPOSR) ? vposr : vhposr;
@@ -977,7 +985,7 @@ uint32_t aga_peek_beam_at(const aga_t *a, uint32_t reg, int size, uint32_t add_c
         }
         if (vpos >= maxv) vpos %= maxv;
     }
-    uint16_t vposr  = (uint16_t)((a->ntsc_strap ? VPOSR_ID_AGA_NTSC : VPOSR_ID_AGA_PAL)
+    uint16_t vposr  = (uint16_t)(agnus_id(a, a->ntsc_strap)
                                  | (a->lof ? 0x8000 : 0) | (lol ? VPOSR_LOL : 0) | ((vpos >> 8) & 7));
     uint16_t vhposr = (uint16_t)(((vpos & 0xFF) << 8) | (hpos & 0xFF));
     uint16_t w = ((reg & 0x1FE) == VPOSR) ? vposr : vhposr;
@@ -991,7 +999,7 @@ uint32_t aga_peek_beam_at(const aga_t *a, uint32_t reg, int size, uint32_t add_c
 uint32_t aga_peek_beam(const aga_t *a, uint32_t reg, int size)
 {
     uint32_t vpos = (uint32_t)a->vpos, hpos = (uint32_t)a->hpos;
-    uint16_t vposr  = (uint16_t)((a->ntsc_strap ? VPOSR_ID_AGA_NTSC : VPOSR_ID_AGA_PAL)
+    uint16_t vposr  = (uint16_t)(agnus_id(a, a->ntsc_strap)
                                  | (a->lof ? 0x8000 : 0) | (a->lol ? VPOSR_LOL : 0) | ((vpos >> 8) & 7));
     uint16_t vhposr = (uint16_t)(((vpos & 0xFF) << 8) | (hpos & 0xFF));
     uint16_t w = ((reg & 0x1FE) == VPOSR) ? vposr : vhposr;
@@ -1082,6 +1090,8 @@ uint32_t aga_peek_color(const aga_t *a, int index) { return a->color[index & 255
 uint32_t aga_peek_bplpt(const aga_t *a, int plane) { return a->pf.bplpt[plane & 7]; }
 uint32_t aga_peek_copper_pc(const aga_t *a) { return a->cop.pc; }
 
+/* Upstream AGA-STORM 1.128: DMA-visible chip window, caller guarantees reserved memory. */
+
 void aga_set_render(aga_t *a, int on)
 {
     a->cfg.render = on ? 1 : 0;
@@ -1105,6 +1115,12 @@ void aga_set_gamma(aga_t *a, int gamma)
     a->cfg.gamma = gamma >= 0 && gamma < TONE_GAMMAS ? gamma : 0;
     bright_build(a);
 }
+void aga_set_machine(aga_t *a, int m)
+{
+    a->cfg.machine = m < 0 || m > 2 ? 0 : m;
+    aga_set_ecs(a, 0);                          /* a program's own choice before does not count */
+}
+void aga_set_chip_size(aga_t *a, uint32_t size) { a->chipmask = size - 1; }
 void aga_set_ntsc(aga_t *a, int on) { a->cfg.ntsc = on ? 1 : 0; }
 int aga_is_ntsc(const aga_t *a) { return a->ntsc; }
 int aga_is_ntsc_clock(const aga_t *a) { return a->ntsc_strap; }

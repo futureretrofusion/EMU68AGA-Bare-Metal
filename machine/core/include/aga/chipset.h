@@ -67,6 +67,7 @@ typedef struct aga_config {
     int render;             /* 0 = skip pixel rendering (headless timing only) */
     int weave;              /* 1 = interlaced frames woven, both fields at once (aga_set_weave) */
     int bright;             /* the picture's brightness in percent; 0 or 100 = the palette's own */
+    int machine;            /* 0 AGA, 1 ECS, 2 OCS: aga_set_machine */
     int gamma;              /* the picture's gamma: 0 Exact (the palette's own), 1 CRT, 2 Lighter */
 } aga_config_t;
 
@@ -90,6 +91,9 @@ void     aga_reset(aga_t *a);
 void     aga_set_ecs(aga_t *a, int on);
 void     aga_set_ecs_forced(aga_t *a, int on);   /* the user's "always ECS": never given up */
 int      aga_get_ecs(const aga_t *a);
+/* What the whole machine has, from the next aga_reset() on: 0 AGA, 1 ECS, 2 OCS.
+   With ECS and OCS a program gets no AGA, whatever it asks for. */
+void     aga_set_machine(aga_t *a, int m);
 /* Što je ECS Denise vidjela od AGA u ovoj sesiji, za kernel log:
    bit 0 AGA dohvaćanje (FMODE, osam ravnina), bit 1 AGA boja (LOCT,
    banka, BPLCON4), bit 2 24-bitni parovi boja u dvije banke, bit 3 24-bitni
@@ -253,9 +257,7 @@ int      aga_state_validate(const aga_t *a, const void *src, size_t bytes);
 int      aga_state_load(aga_t *a, const void *src, size_t bytes);
 uint16_t aga_state_intena(const aga_t *a);
 void aga_audio_snapshot_resync(aga_t *a);
-int aga_state_live_ready(const aga_t *a);
-int aga_state_live_compatible(const aga_t *a,const void *src,size_t bytes);
-int aga_disk_media_busy(const aga_t *a);
+int aga_disk_dma_active(const aga_t *a);
 
 
 /* ---- DMA slot trace (build the core with -DAGA_TRACE) --------------------- */
@@ -312,6 +314,7 @@ uint32_t aga_peek_fetch_stat(const aga_t *a, int i);  /* 0 lines, 1 no window, 2
                                                          3 no planes, 4 too many, 5 fetched */
 void     aga_set_frame_skip(aga_t *a, int on);   /* skip drawing whole frames while the host is behind */
 uint32_t aga_frames_skipped(const aga_t *a);
+void     aga_set_chip_size(aga_t *a, uint32_t size); /* 1.128; caller supplies power-of-two backed RAM */
 void     aga_set_render(aga_t *a, int on);   /* 0 = samo vrijeme, bez piksela: za ploču bez video izlaza */   /* zadnja vrijednost upisana u registar */
 uint32_t aga_peek_color(const aga_t *a, int index);     /* 24-bitni unos palete 0..255 */
 uint32_t aga_peek_bplpt(const aga_t *a, int plane);

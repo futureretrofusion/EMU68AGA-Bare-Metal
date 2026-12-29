@@ -89,6 +89,7 @@ uint32_t EMIT_move(struct TranslatorContext *ctx)
     int is_load_immediate = 0;
     uint32_t immediate_value = 0;
     int loaded_in_dest = 0;
+    uint8_t lazy_kind = LAZY_NONE;
     uint32_t insn_consumed = 1;
     int done = 0;
     int fused_opcodes = 0;
@@ -461,9 +462,15 @@ uint32_t EMIT_move(struct TranslatorContext *ctx)
                     break;
                 case 2:
                     immediate_value = cache_read_16(ICACHE, (uintptr_t)ctx->tc_M68kCodePtr);
+                    if (sign_ext) {
+                        immediate_value = (int32_t)(int16_t)immediate_value;
+                    }
                     break;
                 case 1:
                     immediate_value = cache_read_16(ICACHE, (uintptr_t)ctx->tc_M68kCodePtr) & 0xff;
+                    if (sign_ext) {
+                        immediate_value = (int32_t)(int8_t)immediate_value;
+                    }
                     break;
             }
         }
@@ -482,8 +489,10 @@ uint32_t EMIT_move(struct TranslatorContext *ctx)
 
         if (update_mask && !is_load_immediate)
         {
-            /* preload CC into a register */
-            (void)RA_GetCC(ctx);
+            const int z_only = (size != 4 && update_mask == SR_Z);
+
+            /* Store dolazi nakon testa, ali nijedan store u M68k_EA.c ne mijenja NZCV */
+            lazy_kind = z_only ? LAZY_Z : LAZY_TST;
 
             switch (size)
             {
@@ -542,6 +551,10 @@ uint32_t EMIT_move(struct TranslatorContext *ctx)
 
     if (!is_movea)
     {
+        /* Flagovi ostaju u NZCV za granu koja slijedi */
+        if (lazy_kind != LAZY_NONE && M68K_LazyCC(ctx, lazy_kind, update_mask))
+            update_mask = 0;
+
         if (update_mask)
         {
             uint8_t cc = RA_ModifyCC(ctx);

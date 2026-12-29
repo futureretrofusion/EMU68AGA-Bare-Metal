@@ -30,7 +30,7 @@ uint8_t *q_buffer;
 volatile uint64_t q_head;
 volatile uint64_t q_tail;
 spinlock_t q_lock;
-#define Q_SIZE (16*1024*1024)
+#define Q_SIZE (2*1024*1024)
 
 void q_push(uint8_t data)
 {
@@ -62,6 +62,9 @@ int fast_serial = 0;
 void putByte(void *io_base, char chr)
 {
     (void)io_base;
+
+    if (chr == 0)
+        return;
 
     if (redirect)
     {
@@ -112,6 +115,9 @@ static inline void waitSerOUT(void *io_base)
 
 static inline void putByte(void *io_base, char chr)
 {
+    if (chr == 0)
+        return;
+
     if (serial_up)
     {
         waitSerOUT(io_base);
@@ -135,6 +141,29 @@ volatile unsigned char print_lock = 0;
 
 void __printf_chk(int, const char *restrict format, ...)
 {
+#ifdef FRF_RELEASE_QUIET                        /* the radio may own the UART, and text costs start-up time */
+    (void)format;
+    return;
+#else
+    va_list v;
+    va_start(v, format);
+
+    while (__atomic_test_and_set(&print_lock, __ATOMIC_ACQUIRE))
+        __asm__ volatile("yield");
+
+    vkprintf_pc(putByte, (void *)ARM_PERIIOBASE, format, v);
+
+    __atomic_clear(&print_lock, __ATOMIC_RELEASE);
+
+    va_end(v);
+#endif
+}
+
+
+void __fprintf_chk(void *, int, const char *restrict format, ...)
+{
+    (void)format;
+
     va_list v;
     va_start(v, format);
 
@@ -150,6 +179,10 @@ void __printf_chk(int, const char *restrict format, ...)
 
 void kprintf(const char * restrict format, ...)
 {
+#ifdef FRF_RELEASE_QUIET                        /* the radio may own the UART, and text costs start-up time */
+    (void)format;
+    return;
+#else
     va_list v;
     va_start(v, format);
 
@@ -160,15 +193,21 @@ void kprintf(const char * restrict format, ...)
     __atomic_clear(&print_lock, __ATOMIC_RELEASE);
 
     va_end(v);
+#endif
 }
 
 void vkprintf(const char * restrict format, va_list args)
 {
+#ifdef FRF_RELEASE_QUIET                        /* the radio may own the UART, and text costs start-up time */
+    (void)format; (void)args;
+    return;
+#else
     while(__atomic_test_and_set(&print_lock, __ATOMIC_ACQUIRE)) __asm__ volatile("yield");
 
     vkprintf_pc(putByte, (void*)ARM_PERIIOBASE, format, args);
 
     __atomic_clear(&print_lock, __ATOMIC_RELEASE);
+#endif
 }
 
 /* status register flags */
@@ -274,6 +313,76 @@ uint32_t get_clock_rate(uint32_t clock_id)
 
     return LE32(FBReq[6]);
 }
+
+#ifdef FRF_PI4_XHCI_HID
+/* Raspberry Pi firmware property tag used by the working bcmpcie.library
+ * after BCM2711 PCIe reset: reload/notify the VL805 firmware at BDF 01:00.0.
+ * The tag has one 32-bit input value, so its request length is 4 bytes. */
+int frf_notify_xhci_reset(uint32_t pci_bdf)
+{
+    FBReq[0] = LE32(7u * 4u);
+    FBReq[1] = 0;
+    FBReq[2] = LE32(0x00030058u); /* NOTIFY_XHCI_RESET */
+    FBReq[3] = LE32(4u);
+    FBReq[4] = LE32(4u);          /* request payload length */
+    FBReq[5] = LE32(pci_bdf);
+    FBReq[6] = 0;
+
+    arm_flush_cache((intptr_t)FBReq, 28);
+#if defined(FRF_PI4_SAFE_VL805_NOTIFY)
+    /* R125: the R115 shared mailbox helpers wait FOREVER when VideoCore
+     * fails to respond. Use a bounded sender/receiver specifically for
+     * NOTIFY_XHCI_RESET. This does not change other firmware APIs.
+     * Never perform another notify automatically after a timeout:
+     * the mailbox exchange may have been received but the reply lost.
+     * Timer low counter wrap is safe for these short windows. */
+    volatile uint32_t *status=(volatile uint32_t*)(ARM_PERIIOBASE+0xB898);
+    volatile uint32_t *send=(volatile uint32_t*)(ARM_PERIIOBASE+0xB8A0);
+    volatile uint32_t *recv=(volatile uint32_t*)(ARM_PERIIOBASE+0xB880);
+    volatile uint32_t *clock=(volatile uint32_t*)(ARM_PERIIOBASE+0x3004);
+    const uint32_t phys=(uint32_t)mmu_virt2phys((intptr_t)FBReq);
+    uint32_t begin=LE32(*clock);
+    while (LE32(*status)&MBOX_TX_FULL) {
+        dsb();
+        if ((uint32_t)(LE32(*clock)-begin)>=500000u)
+            return -3; /* mailbox TX stuck; NO reset sent */
+        __asm__ volatile("yield");
+    }
+    dmb();
+    *send=LE32((phys&~MBOX_CHANMASK)|8u);
+    dsb();
+    begin=LE32(*clock);
+    int replied=0;
+    while ((uint32_t)(LE32(*clock)-begin)<5000000u) {
+        if (LE32(*status)&MBOX_RX_EMPTY) {
+            dsb();
+            __asm__ volatile("yield");
+            continue;
+        }
+        dmb();
+        const uint32_t packet=LE32(*recv);
+        dmb();
+        if ((packet&MBOX_CHANMASK)==8u &&
+             (packet&~MBOX_CHANMASK)==(phys&~MBOX_CHANMASK)) {
+            replied=1;
+            break;
+        }
+    }
+    if(!replied)
+        return -4; /* mailbox RX timed out, no automatic retry */
+#else
+    mbox_send(8, mmu_virt2phys((intptr_t)FBReq));
+    mbox_recv(8);
+#endif
+    arm_dcache_invalidate((intptr_t)FBReq, 28);
+
+    if (LE32(FBReq[1]) != 0x80000000u)
+        return -1;
+    if ((LE32(FBReq[4]) & 0x80000000u) == 0)
+        return -2;
+    return 0;
+}
+#endif
 
 /* AGA-STORM: brzina na kojoj sat stvarno radi, koju mjeri firmware.
    GET_CLOCK_RATE odgovara brzinom koju je ARM zatražio, pa sat koji je
@@ -531,22 +640,19 @@ void setup_serial()
 
     serial_up = 1;
 
-    e = dt_find_node("/chosen");
+    e = dt_find_node("/emu68/diag");
     if (e)
     {
-        of_property_t * prop = dt_find_property(e, "bootargs");
-        if (prop)
-        {
-            if (strstr(prop->op_value, "fast_serial")) {
-                fast_serial = 1;
-                fastSerial_init();
-            }
-            else
-                fast_serial = 0;
-            
-            if (strstr(prop->op_value, "async_log")) {
-                async = 1;
-            }
+        if (dt_find_property(e, "fast-serial")) {
+            fast_serial = 1;
+            fastSerial_init();
+        }
+        else {
+            fast_serial = 0;
+        }
+
+        if (dt_find_property(e, "async-log")) {
+            async = 1;
         }
     }
 
@@ -603,3 +709,8 @@ void setup_serial()
 }
 
 #endif
+
+bool is_serial_up()
+{
+    return serial_up;
+}

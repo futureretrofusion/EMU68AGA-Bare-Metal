@@ -1,8 +1,10 @@
+<p align="center">
+  <img src="assets/EMU68AGA_Pi3_README_Banner.webp" alt="EMU68AGA Baremetal Pi3 splash banner" width="100%">
+</p>
+
 # EMU68AGA BARE METAL AMIGA
 
-![EMU68AGA Bare Metal boot splash](assets/EMU68AGA_Bare_Metal_Splash.png)
-
-**Future Retro Fusion** — standalone, bare-metal Amiga/AGA system for Raspberry Pi 3A+, integrating Emu68 and AGA-PiStorm virtual chipset work. No physical Amiga or PiStorm adapter required.
+**Future Retro Fusion** — standalone, bare-metal Amiga/AGA system for the Raspberry Pi 3, integrating Emu68 and the AGA-Storm (formerly AGA-PiStorm) virtual chipset. No physical Amiga or PiStorm adapter required.
 
 ## What we are doing
 
@@ -12,46 +14,100 @@ PiStorm and AGA-PiStorm have already shown how much of an Amiga can run in softw
 
 Our role is to adapt and integrate the existing emulation for standalone use, and improve compatibility as development continues. Credit for the underlying work belongs to **Emu68, AGA-PiStorm and their contributors**, with further acknowledgements below.
 
-**Latest Pi 3 experimental pre-release:** [v1.125 RC19 — USB hub improvements,
-experimental LAN9514 identification and selected AGA-STORM 1.125 ports]
-(RELEASE_NOTES_v1.125-Pi3-RC19.md).
-External-hub keyboard and mouse operation has been physically observed
-on Pi3B. Ethernet link/data and universal external-hub gamepad support
-are NOT implemented or guaranteed. Stable status is not implied.
+## Latest version: 1.128-Pi3 RC50 (experimental)
 
-**Latest Pi 3 RTG fix: [v1.124 RC4 — direct-RTG grid fix](RELEASE_NOTES_v1.124-Pi3-RC4-RTG-GridFix.md).** The VideoCore 1.5 VC4 filtering correction has been confirmed working on Pi 3 hardware. RC4 also updates the POST label; its freshly built kernel still requires its first hardware boot test. Driver and kernel are packaged together.
+> **This is an experimental test version.** Expect faults, keep a backup of your SD card and keep your old kernel to
+> go back to. We need people to test it: please
+> [report what works and what does not](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/issues).
 
-**Legacy USB/HID release:** [EMU68AGA Bare Metal v0.10.40a](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/releases/tag/v0.10.40a) (23 October 2026).**
-Hardware-verified Pi 3 USB/HID endian correction, including working gamepad direction and button input. Download the ready-to-copy `kernel8.img` and matching R40a ZIP from that release. The release does not include Kickstart ROM, AmigaOS or commercial software. Earlier R18–R23 experimental release entries have been archived as **unpublished drafts**; their assets and Git tags are retained for maintainers. See [historical release index](docs/ARCHIVED_RELEASES_2026-10-23.md).
+**[Download the kernel](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/releases/tag/v1.128-Pi3-RC50)** | **[Source of this version](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/tree/v1.128-Pi3-RC50)**
 
-## Experimental AGA-Storm v1.121 integration
+| Part | Version |
+|---|---|
+| EMU68AGA Bare Metal (our software) | 1.128-Pi3 RC50, 29 December 2026 |
+| Emu68, the processor | **26.0**, by Michal Schulz and contributors |
+| AGA-Storm, the chipset | **1.128**, selected parts, by Astair86 |
+| PowerPC | from Emu68 26.0, `powerpc.library` 17.15 |
 
-**Pre-release:** [FRF v1.121 RC8](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/releases/tag/v1.121-rc8-frf)
-contains the updated Pi 3 kernel and corresponding source. It merges
-AGA-Storm v1.121 atop our v1.120-derived integration, with the **FRF
-TinyUSB/DWC2 USB stack retained**. The OSD now uses native AGA display
-activity to gate keyboard input. OSD keyboard navigation and activation
-remain **hardware-unverified in RC8**; do not mistake it for the latest
-fully tested release. The previously hardware-verified v0.10.40a is
-still linked below.
+**What is new**
 
-Read [RC8 release notes](RELEASE_NOTES_v1.121_rc8.md),
-[build instructions](docs/BUILD_1.121_RC8.md) and
-[upstream credits](THIRD_PARTY_NOTICES.md) before installing.
+- **PowerPC** for WarpOS programs, next to the 68040. No extra library to install; switch in the menu.
+- **F12 menu** in Amiga style, over games and RTG screens, with mouse, keyboard or gamepad. It sets the Kickstart,
+  start-up drive, chipset, PAL/NTSC, chip RAM, picture, sound, disks and controllers, and can keep the settings.
+- **Bluetooth** for Xbox-type gamepads (Bluetooth LE).
+- **Neptune** from the CaffeineOS ROM: its Amiga-side USB can be switched on. Off by default.
+- **Save states** for WHDLoad games, pause, and safe switching off.
+- **USB drives**: floppy images, .hdf drives, all partitions of a drive, and starting AmigaOS from a USB drive or from
+  a folder on it.
+- **Real floppies** with a Greaseweazle, **USB MIDI**, RGB lock, processor speed and interpreter settings.
+- A list of the **alerts** AmigaOS has shown, with the program that caused them.
 
-### OSD keyboard controls (experimental RC8)
+**How far it is tested**
 
-While a **native AGA game** is displayed, press **Left Ctrl + Left Alt + F12**
-to open or close the on-screen display. **Left Ctrl + Left Shift + F12**
-is an alternate shortcut. Use **Up/Down** to navigate, **Left/Right** to
-change a setting, **Enter** to select, and **Escape** or **F12** to close.
-System reset remains **Ctrl + Left Shift + F11**.
+| Works on a real Pi 3 | Tested in an emulator only, or not confirmed yet |
+|---|---|
+| Menu on F12, also in games (Neptune off) | **Known fault:** with Neptune on, the F12 hotkeys do not come back |
+| PowerPC: the WarpOS program UltimatePPC (RC44) | Starting from a USB drive or a folder on it |
+| Bluetooth gamepad | .hdf start-up, all USB partitions, USB MIDI input |
+| Save states | Keeping the settings over power-off |
+| Pictures with the PowerPC on (no more alert 0100 000F) | Warp3D; sound and USB while the PowerPC is busy |
 
-RC8 OSD keyboard operation is **not yet verified on real Pi 3 hardware**.
-The upstream AGA-Storm PiStorm shortcut is Ctrl+Alt+Help; FRF uses
-F12 because standard PC USB keyboards generally do not have Help.
+Everything else about this version is in the [release notes](RELEASE_NOTES_v1.128-Pi3-RC50.md); how to build it is in
+[docs/BUILD_1.128-Pi3-RC50.md](docs/BUILD_1.128-Pi3-RC50.md).
 
-### Support the original projects
+### Keys
+
+| Key | What it does |
+|---|---|
+| F12 or Ctrl + F9 | The menu |
+| F12 at power-on | The menu before AmigaOS starts: Kickstart and start-up drive |
+| Ctrl + Shift + F12 at power-on | Early Startup |
+| Shift + F12, or Pause | Stops the Amiga, and goes on |
+| Ctrl + Left Shift + F1 to F4 | Disk 1 to 4 into DF0 |
+| Ctrl + Amiga + Amiga, or Ctrl + Left Alt + F11 | Resets the Amiga |
+| Ctrl + Left Shift + F11 | Restarts the Pi |
+
+### Neptune
+
+Neptune is the Amiga-side USB system in the 2 MB CaffeineOS ROM. **We do not supply that ROM.** With Neptune off, our own
+USB on the ARM side runs all the time, in AmigaOS and in games. With it on (F12 > Start-up, then reset the Amiga),
+Neptune has the USB port while AmigaOS runs, and our USB should take over some seconds after a game has stopped
+AmigaOS. **That hand-over does not work reliably on a real Pi 3 yet: the keyboard did not get its hotkeys (F12) back.**
+Leave Neptune off unless you want to test it.
+
+## How it works
+
+The Raspberry Pi starts this program and nothing else. There is no Linux under it, no Amiga and no PiStorm
+adapter. The Pi's four processor cores share the work:
+
+| Core | PowerPC off | PowerPC on |
+|---|---|---|
+| 0 | 68040: Emu68 translates Amiga code into ARM code and keeps the result | the same |
+| 1 | USB and Bluetooth | USB and Bluetooth, and the HDMI sound's upkeep |
+| 2 | the HDMI sound's upkeep | the PowerPC |
+| 3 | the AGA chipset: picture, blitter, copper, sound | the same |
+
+When an Amiga program uses a chipset register, the ARM catches the access and our software chipset answers
+instead of a real one. HDMI shows the chipset's picture or the RTG Workbench. The menu is a separate layer
+over both, which is why it also opens in games.
+
+## How the PowerPC fits in
+
+All four cores had a job already. Core 2 only had a small one, keeping the HDMI sound supplied, so core 1 now
+does that between its USB work. This leaves core 2 free for the PowerPC translator of Emu68 26.0, which runs
+next to the 68040:
+
+- 32 MB of memory are set aside at power-on for translated PowerPC code.
+- The PowerPC and the 68040 call each other through an Amiga interrupt.
+- powerpc.library is built in, so WarpOS programs find it without installing anything.
+
+**Switch:** F12 > Start-up > PowerPC, then reset the Amiga. It is on at power-on; `ppc=off` in `cmdline.txt`
+makes it start switched off. Off, core 2 goes back to the HDMI sound.
+
+Only WarpOS programs use the PowerPC. Ordinary Amiga programs and games do not get faster, and save states are
+not available while it is on.
+
+## Support the original projects
 
 This standalone FRF build depends on the original work of **AGA-Storm
 (previously AGA-PiStorm)** by Astair86 and **Emu68** by Michal Schulz
@@ -66,21 +122,21 @@ and consider supporting ongoing development independently of FRF:
 **VideoCore.card** is the Picasso96 RTG display driver associated with
 Emu68, credited to Michal Schulz and contributors. We preserve RTG
 handoff compatibility work in FRF, but **do not bundle or claim to own
-VideoCore.card** in the RC8 kernel release. On an Amiga with PiStorm,
+VideoCore.card** in the kernel. On an Amiga with PiStorm,
 the official AGA-Storm installer manages the matching driver; do not
 install that package on this independent FRF bare-metal system.
 
 ## Start here
 
-> **RESET THE SYSTEM:** press **Ctrl + Left Shift + F11**. This is the EMU68AGA reset shortcut and is the quickest way to reboot the Amiga without power-cycling the Pi.
-
-- [Download current v0.10.40a release](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/releases/tag/v0.10.40a) — hardware-verified kernel and matching build ZIP.
+- [Releases](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/releases) — ready-made kernels of the earlier versions.
 - **[Use the latest CaffeineOS and replace its Emu68 kernel](docs/INSTALL_CAFFEINEOS.md)** — easiest complete-system route. Keep the CaffeineOS Amiga partitions and Raspberry Pi firmware, replace the selected Emu68 kernel with the current EMU68AGA `kernel8.img`, and use our known-good **1280×720p 50 Hz** HDMI configuration.
 - [Installation and AGS 3.1 Classic SD-card guide](docs/INSTALL_AGS31_CLASSIC.md) — complete partition layout, boot files, Kickstart, AGS and troubleshooting.
 - [Bare Metal splash and embedded artwork](docs/BARE_METAL_SPLASH.md) — exact source/build instructions.
 
-### Older development documentation (not current release)
+### Older versions
 
+- [v1.125 RC19](RELEASE_NOTES_v1.125-Pi3-RC19.md), [v1.124 RC4](RELEASE_NOTES_v1.124-Pi3-RC4-RTG-GridFix.md),
+  [v1.123-1P](RELEASE_NOTES_v1.123-1P.md) and [v1.121 RC8](RELEASE_NOTES_v1.121_rc8.md) — notes.
 - [v0.1-alpha notes](RELEASE_NOTES_v0.1-alpha.md) — historical early tester release; not the current hardware-verified kernel.
 - [v0.10.25 hardware-tested boot pairing](docs/BOOT_COMBINATION_v0.10.25.md) — exact boot-file provenance, SHA-256 and tests.
 - [v0.10.25 ROM-free boot support ZIP](distribution/EMU68AGA_BARE_METAL_v0.10.25_BOOT_SUPPORT_ROM_FREE.zip) — exact v0.10.22 configuration; **does not contain a kernel or Kickstart ROM and is not bootable by itself**.
@@ -93,14 +149,6 @@ install that package on this independent FRF bare-metal system.
 - [USB redistribution status](USB-LICENSING.md)
 
 The native USB implementation remains under active development. Source-file notices and third-party attribution are preserved.
-
-## Features exercised in local development
-
-- Emu68 68k JIT, virtual AGA graphics (Alice/Lisa/Paula), Copper, blitter and CIA emulation.
-- HDMI video and Paula audio, 2 MiB Chip RAM, 512 KiB Ranger memory and Zorro III Fast RAM.
-- 32 GB microSD layout with FAT32 boot and Emu68 `0x76` Amiga/AGS partitions and an Emu68 ROM-board/autoconfig path.
-- USB keyboard/mouse in the local build, with experimental joypad-to-Amiga-port-2 mapping.
-- Amiga soft-reset/autoconfig fixes in v0.10.21; WHDLoad game compatibility still varies by title/demo.
 
 ## Special thanks
 

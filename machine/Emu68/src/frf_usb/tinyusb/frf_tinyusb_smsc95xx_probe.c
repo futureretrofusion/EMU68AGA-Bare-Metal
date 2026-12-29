@@ -18,6 +18,7 @@
 #define FRF_LAN95_VID    0x0424u
 #define FRF_LAN95_PID    0xec00u
 #define FRF_LAN9500_PID  0x9500u
+#define FRF_LAN7800_PID  0x7800u /* Pi3B+ LAN7515 Ethernet function */
 #define FRF_LAN95_IDREV  0x0000u
 
 extern void kprintf(const char *fmt,...);
@@ -48,9 +49,10 @@ uint16_t frf_lan95_open(uint8_t rhport,uint8_t addr,
     const tusb_desc_interface_t *itf, uint16_t remain) {
     (void)rhport;
     uint16_t vid=0,pid=0;
+    if (!itf || remain < sizeof(tusb_desc_interface_t)) return 0;
     if (!tuh_vid_pid_get(addr,&vid,&pid) ||
         vid!=FRF_LAN95_VID ||
-        (pid!=FRF_LAN95_PID && pid!=FRF_LAN9500_PID) ||
+        (pid!=FRF_LAN95_PID && pid!=FRF_LAN9500_PID && pid!=FRF_LAN7800_PID) ||
         lan95.addr || itf->bAlternateSetting!=0 ||
         itf->bInterfaceNumber!=0) return 0;
     if (remain < sizeof(tusb_desc_interface_t) ||
@@ -79,7 +81,7 @@ uint16_t frf_lan95_open(uint8_t rhport,uint8_t addr,
             ((uint32_t)itf->bInterfaceSubClass<<16)|
             ((uint32_t)itf->bInterfaceProtocol<<8)|
             itf->bInterfaceNumber,4u);
-    kprintf("[FRF-LAN95] Pi3B vendor USB Ethernet candidate %04x:%04x addr=%u endpoints=%u\n",
+    kprintf("[FRF-LAN95] Pi3B/B+ vendor USB Ethernet candidate %04x:%04x addr=%u endpoints=%u\n",
             vid,pid,addr,endpoints);
     return n;
 }
@@ -144,6 +146,6 @@ void frf_lan95_close(uint8_t addr) {
     }
 }
 const usbh_class_driver_t frf_lan95_probe_driver={
-    "FRF-LAN95-READONLY",frf_lan95_init,frf_lan95_deinit,frf_lan95_open,
+    "FRF-LAN-READONLY",frf_lan95_init,frf_lan95_deinit,frf_lan95_open,
     frf_lan95_set_config,frf_lan95_xfer,frf_lan95_close
 };

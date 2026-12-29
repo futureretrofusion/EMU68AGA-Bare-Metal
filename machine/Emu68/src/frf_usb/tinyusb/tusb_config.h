@@ -8,7 +8,9 @@
 #define CFG_TUSB_RHPORT0_MODE (OPT_MODE_HOST | OPT_MODE_HIGH_SPEED)
 #define CFG_TUH_ENABLED 1
 #define CFG_TUH_MAX_SPEED OPT_MODE_HIGH_SPEED
-#define CFG_TUH_HUB 4
+/* A 7-port hub is two hubs in one case and a Pi 3B+ already contains two. */
+#define CFG_TUH_HUB 8
+#define CFG_TUH_INTERFACE_MAX 16
 #define CFG_TUH_DEVICE_MAX 16
 /* Pi3B: TinyUSB's Synopsys DWC2 HCD normally reserves only 16 *endpoint
  * records*, not 16 *devices*. Three chained hubs consume up to 6 records
@@ -17,16 +19,29 @@
  * enumeration. A USB flash drive needs EP0 + bulk IN + bulk OUT.
  * This table is SOFTWARE bookkeeping, not the controller's finite
  * hardware-channel count. The HCD schedules channels dynamically. */
-#define CFG_TUH_DWC2_ENDPOINT_MAX 64u
+#define CFG_TUH_DWC2_ENDPOINT_MAX 96u
 /* R12 only provided 256 bytes by default. Several modern controller
  * HID configurations/reports are larger; otherwise the class won't mount
  * and the device appears invisible even after successful USB enumeration. */
 #define CFG_TUH_ENUMERATION_BUFSIZE 1024
-#define CFG_TUH_HID 8
+#define CFG_TUH_HID 16
 #define CFG_TUH_MSC 4
 #define CFG_TUH_MIDI 4
+/* Greaseweazle (frf_greaseweazle.c). CDC ACM only: the vendor serial chips
+   stay with the serial MIDI driver. A track's flux comes at some 400 KB/s
+   without a pause, so long transfers and not a packet at a time. */
+#define CFG_TUH_CDC 1
+#define CFG_TUH_CDC_FTDI 0
+#define CFG_TUH_CDC_CP210X 0
+#define CFG_TUH_CDC_CH34X 0
+#define CFG_TUH_CDC_PL2303 0
+#define CFG_TUH_CDC_RX_BUFSIZE 16384
+#define CFG_TUH_CDC_RX_EPSIZE 4096
+#define CFG_TUH_CDC_TX_BUFSIZE 16384
+#define CFG_TUH_CDC_TX_EPSIZE 4096
+#define CFG_TUH_CDC_LINE_CONTROL_ON_ENUM 0x03
 #define CFG_TUH_MIDI_STREAM_API 0
-#define CFG_TUH_MSC_MAXLUN 1
+#define CFG_TUH_MSC_MAXLUN 8
 #define CFG_TUSB_MEM_ALIGN __attribute__((aligned(64)))
 #define CFG_TUSB_DEBUG 0
 #define CFG_TUH_DWC2_DMA_ENABLE 1

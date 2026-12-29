@@ -55,6 +55,8 @@ uint8_t RA_GetCC(struct TranslatorContext *ctx);
 uint8_t RA_ModifyCC(struct TranslatorContext *ctx);
 void RA_FlushCC(struct TranslatorContext *ctx);
 void RA_StoreCC(struct TranslatorContext *ctx);
+uint16_t RA_GetCCState(void);
+void RA_SetCCState(uint16_t state);
 uint8_t RA_GetFPCR(struct TranslatorContext *ctx);
 uint8_t RA_ModifyFPCR(struct TranslatorContext *ctx);
 void RA_FlushFPCR(struct TranslatorContext *ctx);

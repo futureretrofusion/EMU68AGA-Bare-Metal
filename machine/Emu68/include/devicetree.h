@@ -1,3 +1,12 @@
+/*
+    Copyright © 2019 Michal Schulz <michal.schulz@gmx.de>
+    https://github.com/michalsc
+
+    This Source Code Form is subject to the terms of the
+    Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed
+    with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
+*/
+
 #ifndef _DEVICETREE_H
 #define _DEVICETREE_H
 
@@ -35,6 +44,7 @@ typedef struct of_property {
     char *              op_name;
     void *              op_value;
     uint32_t            op_length;
+    bool                op_built_in;
 } of_property_t;
 
 typedef struct of_node {
@@ -64,6 +74,7 @@ uint32_t dt_get_property_value_u32(void *key, const char *propname, uint32_t def
 of_node_t * dt_make_node(const char *name);
 void dt_add_node(of_node_t *parent, of_node_t *node);
 void dt_add_property(of_node_t *node, const char *propname, const void *propvalue, uint32_t proplen);
+bool dt_is_compatible(of_node_t *node, const char *name);
 
 #ifdef __cplusplus
 }

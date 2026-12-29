@@ -1263,6 +1263,10 @@ bool tuh_edpt_xfer(tuh_xfer_t* xfer) {
   return true;
 }
 
+bool frf_usbh_enumerating(void) {
+  return _usbh_data.enumerating_daddr != TUSB_INDEX_INVALID_8 || !osal_queue_empty(_usbh_daq);
+}
+
 bool tuh_edpt_abort_xfer(uint8_t daddr, uint8_t ep_addr) {
   TU_LOG_USBH("[%u] Aborted transfer on EP %02X\r\n", daddr, ep_addr);
   const uint8_t epnum = tu_edpt_number(ep_addr);

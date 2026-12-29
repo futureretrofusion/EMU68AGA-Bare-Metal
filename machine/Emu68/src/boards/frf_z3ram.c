@@ -10,6 +10,13 @@
 #define FRF_Z3RAM_BYTES (128u * 1024u * 1024u)
 
 uintptr_t frf_z3ram_phys = 0;
+/* Save state slots: taken off the end of RAM by mmu.c, never shown to the 68k */
+uintptr_t frf_snap_pool_phys = 0;
+uint32_t frf_snap_pool_slots = 0;
+uint32_t frf_snap_slot_bytes = 0;
+/* The settings menu's picture, two buffers (aga_hvs.c), also mmu.c's */
+uintptr_t frf_menu_phys = 0;
+uint32_t frf_menu_bytes = 0;
 uint32_t frf_z3ram_guest_base;
 uint32_t  frf_z3ram_size = FRF_Z3RAM_BYTES;
 

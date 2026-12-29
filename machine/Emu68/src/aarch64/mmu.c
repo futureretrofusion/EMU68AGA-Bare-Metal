@@ -7,8 +7,9 @@
     with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
 */
 
+#include "globals.h"
 #include <stdint.h>
-#include "mmu.h"
+#include <emu68/aarch64/mmu.h>
 #include "support.h"
 #include "tlsf.h"
 #include "A64.h"
@@ -232,9 +233,12 @@ extern uintptr_t unicam_size;
 #ifdef FRF_VIRTUAL_AGA
 extern uintptr_t frf_z3ram_phys;
 extern uint32_t frf_z3ram_size;
+#include "frf_kick.h"
+extern uintptr_t frf_snap_pool_phys;
+extern uintptr_t frf_menu_phys;
+extern uint32_t frf_menu_bytes;
+extern uint32_t frf_snap_pool_slots, frf_snap_slot_bytes;
 #endif
-extern void* m68k_jit_phys_base;
-extern void* ppc_jit_phys_base;
 
 void mmu_init()
 {
@@ -289,13 +293,13 @@ void mmu_init()
 
                 uint32_t m68k_jit_size = dt_get_property_value_u32(e, "m68k-jit-size", 0, FALSE) << 20;
                 size -= m68k_jit_size;
-                m68k_jit_phys_base = (void *)(addr + size);
+                globals.m68k_jit_phys_base = (void *)(addr + size);
 
                 if (dt_find_property(e, "ppc-enable"))
                 {
                     uint32_t ppc_jit_size = dt_get_property_value_u32(e, "ppc-jit-size", 0, FALSE) << 20;
                     size -= ppc_jit_size;
-                    ppc_jit_phys_base = (void *)(addr + size);
+                    globals.ppc_jit_phys_base = (void *)(addr + size);
                 }
             }
 
@@ -345,6 +349,36 @@ void mmu_init()
                     frf_z3ram_size = 0;
                 }
             }
+            /* The settings menu's two pictures. The HVS reaches the first
+               gigabyte only. */
+            if (frf_menu_phys == 0 && size > (64u << 20) && addr + size <= 0x40000000) {   /* a Pi 4 has more blocks: the lowest */
+                frf_menu_bytes = 8u << 20;
+                size -= frf_menu_bytes + (2u << 20);       /* and the mouse pointer's */
+                frf_menu_phys = addr + size;
+                update_needed = 1;
+            }
+#ifdef FRF_SNAP_DEV_CAPTURE
+            /* Several Kickstarts to choose from (frf_kick.c). */
+            if (last_block && frf_kick_phys == 0 && size > (256u << 20)) {
+                size -= FRF_KICK_ROOM;
+                frf_kick_phys = addr + size;
+                update_needed = 1;
+            }
+            /* Four save state slots. The 68k keeps at least 192 MB here beside
+               its Zorro III board; smaller slots before fewer of them. */
+            if (last_block && frf_snap_pool_phys == 0) {
+                for (uint32_t mb = 24; mb >= 8; mb -= 8) {
+                    uintptr_t need = (uintptr_t)4 * mb << 20;
+                    if (size < need + (192u << 20)) continue;
+                    size -= need;
+                    frf_snap_pool_phys = addr + size;
+                    frf_snap_slot_bytes = mb << 20;
+                    frf_snap_pool_slots = 4;
+                    update_needed = 1;
+                    break;
+                }
+            }
+#endif
 #endif
 
 #ifdef PISTORM_ANY_MODEL
@@ -521,7 +555,7 @@ void put_2m_page(uintptr_t phys, uintptr_t virt, uint32_t attr_low, uint32_t att
     }
 
     p->mp_entries[idx_l2] = phys & 0x0000ffffffe00000;
-    p->mp_entries[idx_l2] |= attr_low | MMU_PAGE;
+    p->mp_entries[idx_l2] |= attr_low | A64_MMU_BLOCK;
     p->mp_entries[idx_l2] |= ((uint64_t)attr_high) << 52;
 
     DMAP(kprintf("L2[%d] = %016x\n", idx_l2, p->mp_entries[idx_l2]));
@@ -720,3 +754,4 @@ void mmu_unmap(uintptr_t virt, uintptr_t length)
 "       dsb     sy                  \n"
 "       isb                         \n");
 }
+void mmu_print_stats(void) { }

@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "tusb.h"
+#include "frf_usb_lend_shim.h"
 #include "../frf_usb_mass.h"
 #include "../frf_pi4_mouse_bridge.h"
 #include "../frf_r22_input_diag.h"
@@ -221,9 +222,9 @@ struct frf_mouse_bridge {
     struct R144MouseLayout layout;
     uint8_t eligible,passive,tried,pending,mode,bad;
 };
-static struct frf_mouse_bridge mouse_bridge[17][8];
+static struct frf_mouse_bridge mouse_bridge[17][CFG_TUH_HID];
 static struct frf_mouse_bridge *mouse_state(uint8_t a,uint8_t i)
-{ return a && a<=16u && i<8u ? &mouse_bridge[a][i] : 0; }
+{ return a && a<=16u && i<CFG_TUH_HID ? &mouse_bridge[a][i] : 0; }
 static volatile uint32_t mouse_wheel_reports,mouse_wheel_notches,mouse_last_len,mouse_mode,mouse_vidpid,mouse_eligible;
 extern int frf_vcia_wheel_pair(uint8_t code);
 static void mouse_wheel(int delta)
@@ -245,6 +246,7 @@ void frf_tinyusb_mouse_packet_stats(uint32_t *len,uint32_t *mode)
     *len=__atomic_load_n(&mouse_last_len,__ATOMIC_RELAXED);
     *mode=__atomic_load_n(&mouse_mode,__ATOMIC_RELAXED);
 }
+volatile uint32_t frf_mouse_clicks[2];           /* left and right presses that arrived, for the menu */
 void frf_tinyusb_mouse_identity_stats(uint32_t *id,uint32_t *eligible)
 {
     *id=__atomic_load_n(&mouse_vidpid,__ATOMIC_RELAXED);
@@ -302,46 +304,89 @@ static volatile uint32_t frf_r23_keyboard_last_mount;
  * LED change from the keyboard callback; submit on CPU1 outside the HID IN
  * callback. Keyboard without LED report gets 3 tries only, never blocks input.
  * HID bit 1 = Caps Lock, mirrors the virtual Amiga's mechanical latch. */
-static struct {
+#define FRF_KBDS 8u
+static struct frf_kbd {
     uint8_t addr,idx,desired,wire,done,busy,pending,tries;
     uint32_t last_ms;
-} frf_kbd_led;
+    uint8_t last[8],report_id;
+} frf_kbd[FRF_KBDS];
+static struct frf_kbd *kbd_find(uint8_t addr,uint8_t idx)
+{
+    for(unsigned i=0;i<FRF_KBDS;i++)if(frf_kbd[i].addr==addr && (!addr || frf_kbd[i].idx==idx))return &frf_kbd[i];
+    return 0;
+}
+/* All keyboards act as one: a key is down while any of them holds it. */
+static void kbd_merge(void)
+{
+    uint8_t r[8]={0}; unsigned n=2;
+    for(unsigned i=0;i<FRF_KBDS;i++)if(frf_kbd[i].addr){
+        r[0]|=frf_kbd[i].last[0];
+        for(unsigned k=2;k<8u;k++){
+            const uint8_t u=frf_kbd[i].last[k]; unsigned q=2;
+            if(u<4u)continue;
+            while(q<n && r[q]!=u)q++;
+            if(q==n && n<8u)r[n++]=u;
+        }
+    }
+    frf_native_usb_keyboard_boot_report(r);
+}
+static void kbd_report(uint8_t addr,uint8_t idx,const uint8_t *data)
+{
+    struct frf_kbd *k=kbd_find(addr,idx);
+    if(!k)return;
+    for(unsigned i=2;i<8u;i++)if(data[i]>=1u && data[i]<=3u)return;   /* rollover error: not "all keys up" */
+    for(unsigned i=0;i<8u;i++)k->last[i]=data[i];
+    kbd_merge();
+}
+static void kbd_led_update(void)
+{
+    const uint8_t leds=frf_native_usb_keyboard_led_mask();
+    for(unsigned i=0;i<FRF_KBDS;i++)if(frf_kbd[i].addr && frf_kbd[i].desired!=leds){
+        frf_kbd[i].desired=leds; frf_kbd[i].pending=1; frf_kbd[i].tries=0;
+    }
+}
 void tuh_hid_set_report_complete_cb(uint8_t addr,uint8_t idx,
                                      uint8_t report_id,uint8_t type,uint16_t len)
 {
     (void)report_id;
-    if(addr!=frf_kbd_led.addr || idx!=frf_kbd_led.idx ||
-       type!=HID_REPORT_TYPE_OUTPUT || !frf_kbd_led.busy)return;
-    frf_kbd_led.busy=0;
+    struct frf_kbd *k=kbd_find(addr,idx);
+    if(!addr || !k || type!=HID_REPORT_TYPE_OUTPUT || !k->busy)return;
+    k->busy=0;
     if(len==1u){
-        frf_kbd_led.done=frf_kbd_led.wire;
-        frf_kbd_led.tries=0;
-        frf_kbd_led.pending=(frf_kbd_led.done!=frf_kbd_led.desired);
-    }else if(frf_kbd_led.tries>=3u) {
-        frf_kbd_led.pending=0; /* unsupported: do not hammer USB control EP */
-    }else {
-        frf_kbd_led.pending=1;
-    }
+        k->done=k->wire;
+        k->tries=0;
+        k->pending=(k->done!=k->desired);
+    }else k->pending=k->tries<3u;  /* unsupported: do not hammer USB control EP */
 }
 static void frf_kbd_led_service(void)
 {
-    if(!frf_kbd_led.pending||frf_kbd_led.busy||!frf_kbd_led.addr)return;
     const uint32_t now=tusb_time_millis_api();
-    if((uint32_t)(now-frf_kbd_led.last_ms)<150u)return;
-    frf_kbd_led.last_ms=now;
-    if(!tuh_hid_mounted(frf_kbd_led.addr,frf_kbd_led.idx)){
-        frf_kbd_led.pending=0;return;
-    }
-    frf_kbd_led.wire=frf_kbd_led.desired;
-    if(tuh_hid_set_report(frf_kbd_led.addr,frf_kbd_led.idx,0,
-                          HID_REPORT_TYPE_OUTPUT,&frf_kbd_led.wire,1u)){
-        frf_kbd_led.busy=1;
-        frf_kbd_led.tries++;
-    }else if(++frf_kbd_led.tries>=3u){
-        frf_kbd_led.pending=0;
+    for(unsigned i=0;i<FRF_KBDS;i++){
+        struct frf_kbd *k=&frf_kbd[i];
+        if(!k->addr || !k->pending || k->busy || (uint32_t)(now-k->last_ms)<150u)continue;
+        k->last_ms=now;
+        if(!tuh_hid_mounted(k->addr,k->idx)){ k->pending=0; continue; }
+        k->wire=k->desired;
+        if(tuh_hid_set_report(k->addr,k->idx,0,HID_REPORT_TYPE_OUTPUT,&k->wire,1u)){
+            k->busy=1;
+            k->tries++;
+        }else if(++k->tries>=3u)k->pending=0;
+        return;                     /* one request at a time */
     }
 }
-
+#include "../frf_mouse_merge.h"
+static struct frf_mouse_merge frf_mouse_held;
+uint32_t frf_tinyusb_mice(void) { return frf_usb_hid_mouse; }
+static uint8_t mouse_buttons(uint8_t addr,uint8_t idx,uint8_t buttons)
+{
+    static uint8_t before;
+    const uint8_t all=frf_mouse_merge_report(&frf_mouse_held,addr,idx,buttons);
+    const uint8_t pressed=(uint8_t)(all&~before);
+    before=all;
+    if(pressed&1u)__atomic_add_fetch(&frf_mouse_clicks[0],1u,__ATOMIC_RELAXED);
+    if(pressed&2u)__atomic_add_fetch(&frf_mouse_clicks[1],1u,__ATOMIC_RELAXED);
+    return all;
+}
 
 /* Record RAW successful USB HID packets before any gamepad decoder.
    This identifies controller-synced-but-not-delivered failures. */
@@ -546,13 +591,51 @@ void tuh_midi_umount_cb(uint8_t idx)
     if(tuh_midi_itf_get_info(idx,&inf))
         frf_ua700_generic_unmount(inf.daddr);
 }
+/* USB-MIDI joined to the Amiga's serial port; the UAM1 mailbox gets the same packets as before. */
+#include "../frf_usb_serial_midi.h"
+extern int frf_ua700_midi_out_ready(void);          /* -1 absent, 0 busy, 1 ready */
+extern void frf_ua700_midi_out(const uint8_t pkt[4]);
+extern void frf_ua700_midi_out_flush(void);
+static void midi_send(const uint8_t pkt[4])
+{
+    for(uint8_t i=0;i<CFG_TUH_MIDI;i++)
+        if(tuh_midi_mounted(i) && tuh_midi_get_tx_cable_count(i))(void)tuh_midi_packet_write(i,pkt);
+    if(frf_ua700_midi_out_ready()>0)frf_ua700_midi_out(pkt);
+}
+static int midi_ready(void)
+{
+    static uint32_t since; static bool waiting;
+    bool room=frf_ua700_midi_out_ready()!=0;
+    for(uint8_t i=0;i<CFG_TUH_MIDI;i++)
+        if(tuh_midi_mounted(i) && tuh_midi_get_tx_cable_count(i) && tuh_midi_packet_write_room(i)<4u)room=false;
+    const uint32_t now=tusb_time_millis_api();
+    if(room){ waiting=false; return 1; }
+    if(!waiting){ waiting=true; since=now; }
+    return now-since>500u;                          /* an interface that takes nothing must not block the others */
+}
 static void frf_generic_midi_service(void)
 {
     uint8_t pkt[4];
+    static uint32_t stuck; static bool full;
+    uint8_t n=frf_ua700_midi_out_ready()>=0?1u:0u;
+    for(uint8_t i=0;i<CFG_TUH_MIDI;i++)if(tuh_midi_mounted(i))++n;
+    frf_midi_link.present=n;
+    if(!n)frf_midi_link.to_usb_t=frf_midi_link.to_usb_h;
+    else {
+        frf_midi_service(midi_send,midi_ready);
+        for(uint8_t i=0;i<CFG_TUH_MIDI;i++)if(tuh_midi_mounted(i))(void)tuh_midi_write_flush(i);
+        frf_ua700_midi_out_flush();
+    }
+    /* The wire is slower than USB: wait for the Amiga, but not for one that stopped listening. */
+    if(frf_midi_room()<3u){
+        const uint32_t now=tusb_time_millis_api();
+        if(!full){ full=true; stuck=now; }
+        if(now-stuck<500u)return;
+    }else full=false;
     for(uint8_t idx=0;idx<CFG_TUH_MIDI;idx++) {
         uint32_t limit=32u;
         while(limit-- && tuh_midi_packet_read(idx,pkt))
-            frf_ua700_generic_receive(pkt);
+            { frf_ua700_generic_receive(pkt); if(!full && frf_midi_room()<3u)break; }
     }
 }
 void tuh_mount_cb(uint8_t daddr)
@@ -633,14 +716,15 @@ void tuh_hid_mount_cb(uint8_t addr,uint8_t idx,
         if(v!=0x057eu || p!=0x2009u) {
             frf_usb_hid_keyboard++;
             frf_r23_keyboard_last_mount=((uint32_t)addr<<16)|idx;
-            frf_kbd_led.addr=addr;
-            frf_kbd_led.idx=idx;
-            frf_kbd_led.desired=frf_native_usb_keyboard_led_mask();
-            frf_kbd_led.done=0xffu; /* uninitialised */
-            frf_kbd_led.busy=0;
-            frf_kbd_led.pending=1;
-            frf_kbd_led.tries=0;
-            frf_kbd_led.last_ms=tusb_time_millis_api()-150u;
+            struct frf_kbd *k=kbd_find(addr,idx);
+            if(!k)k=kbd_find(0,0);
+            uint8_t id=0;                   /* some keyboards keep their report id even in boot protocol */
+            for(uint16_t i=0;i+1u<descriptor_len && i<24u;){
+                if(descriptor[i]==0x85u){ id=descriptor[i+1u]; break; }
+                const uint8_t sz=descriptor[i]&3u; i=(uint16_t)(i+1u+(sz==3u?4u:sz));
+            }
+            if(k)*k=(struct frf_kbd){.report_id=id,.addr=addr,.idx=idx,.done=0xffu,.pending=1,
+                .desired=frf_native_usb_keyboard_led_mask(),.last_ms=tusb_time_millis_api()-150u};
         } else ++frf_r23_gamepad_kbd_blocked;
     }
     else if(protocol==HID_ITF_PROTOCOL_MOUSE) {
@@ -677,12 +761,19 @@ void tuh_hid_umount_cb(uint8_t addr,uint8_t idx)
     frf_hid_watch_unmount(addr,idx);
     struct frf_mouse_bridge *m=mouse_state(addr,idx);
     if(m)*m=(struct frf_mouse_bridge){0};
-    if(frf_r23_keyboard_last_mount==(((uint32_t)addr<<16)|idx)) {
-        frf_native_usb_keyboard_force_release();
-        frf_r23_keyboard_last_mount=0u;
-        frf_kbd_led.addr=0;
-        frf_kbd_led.pending=0;
-        frf_kbd_led.busy=0;
+    struct frf_kbd *k=kbd_find(addr,idx);
+    if(k) {
+        /* Release what this keyboard held; keys held on another one stay down. */
+        *k=(struct frf_kbd){0};
+        bool more=false;
+        for(unsigned i=0;i<FRF_KBDS;i++)if(frf_kbd[i].addr)more=true;
+        if(more)kbd_merge(); else frf_native_usb_keyboard_force_release();
+        if(frf_usb_hid_keyboard)--frf_usb_hid_keyboard;
+        if(frf_r23_keyboard_last_mount==(((uint32_t)addr<<16)|idx))frf_r23_keyboard_last_mount=0u;
+    }
+    if(tuh_hid_interface_protocol(addr,idx)==HID_ITF_PROTOCOL_MOUSE){
+        if(frf_usb_hid_mouse)--frf_usb_hid_mouse;
+        aga_virtual_mouse_update(0,0,frf_mouse_merge_gone(&frf_mouse_held,addr,idx)&7u);
     }
     if(frf_r26_receiver_addr==addr && idx==frf_r26_receiver_idx)frf_r26_ctlpending=0;
     frf_tinyusb_pad_unmount(addr,idx);
@@ -770,7 +861,7 @@ void tuh_hid_report_received_cb(uint8_t addr,uint8_t idx,
         if(len>=4u && data[0]==5u && protocol==HID_ITF_PROTOCOL_MOUSE) {
             const uint8_t buttons=data[1];
             aga_virtual_mouse_update((int)(int8_t)data[2],
-                                     (int)(int8_t)data[3],buttons&7u);
+                                     (int)(int8_t)data[3],mouse_buttons(addr,idx,buttons&7u));
             frf_usb_mouse_seen=1;
             frf_usb_mouse_buttons=buttons;
             ++frf_usb_reports;
@@ -781,16 +872,11 @@ void tuh_hid_report_received_cb(uint8_t addr,uint8_t idx,
     if(protocol==HID_ITF_PROTOCOL_KEYBOARD) {
         uint16_t vid=0,pid=0;
         (void)tuh_vid_pid_get(addr,&vid,&pid);
+        const struct frf_kbd *kb=kbd_find(addr,idx);
+        if(len==9u && kb && kb->report_id && data[0]==kb->report_id){ data++; len=8u; }
         if(frf_r23_keyboard_allowed(vid,pid,protocol,len)) {
-            frf_native_usb_keyboard_boot_report(data);
-            {
-                const uint8_t leds=frf_native_usb_keyboard_led_mask();
-                if(leds!=frf_kbd_led.desired){
-                    frf_kbd_led.desired=leds;
-                    frf_kbd_led.pending=1;
-                    frf_kbd_led.tries=0;
-                }
-            }
+            kbd_report(addr,idx,data);
+            kbd_led_update();
             ++frf_usb_reports;
             ++frf_r23_keyboard_report_ok;
             frf_r23_keyboard_last=((uint32_t)addr<<16)|idx;
@@ -821,7 +907,7 @@ void tuh_hid_report_received_cb(uint8_t addr,uint8_t idx,
         }
         uint8_t buttons=data[0];
         aga_virtual_mouse_update((int)(int8_t)data[1],
-                                 (int)(int8_t)data[2],buttons & 7u);
+                                 (int)(int8_t)data[2],mouse_buttons(addr,idx,buttons&7u));
         frf_usb_mouse_seen=1;
         frf_usb_mouse_buttons=buttons;
         frf_usb_reports++;
@@ -871,6 +957,47 @@ static void frf_post_pi3_live(uint32_t port)
         frf_tinyusb_msc_capacity(),post_last_vidpid};
     frf_post_pi3_summary(a);
 }
+#include "frf_usb_owner.h"
+#include "../../frf_bt/frf_bt.h"
+extern void frf_core1_service(void);      /* arm/aga_hdmi.c */
+/* The ROM's USB stack is to have the controller: leave nothing pressed, no drive and no transfer behind. Does not return then. */
+static void frf_usb_let_go(void)
+{
+    extern void aga_virtual_mouse_update(int,int,unsigned),aga_virtual_joy_set(int,uint16_t,int),aga_virtual_pad_buttons(int,uint32_t);
+    extern void frf_native_usb_keyboard_force_release(void),frf_msc_release(void),frf_xpad_lend_close(uint8_t);
+    extern int frf_msc_quiet(void);
+    volatile uint8_t *const r=(volatile uint8_t*)(uintptr_t)0xf2980000u;
+#define OUT(o,v) do{ *(volatile uint32_t*)(r+(o))=__builtin_bswap32(v); __asm__ volatile("dsb sy":::"memory"); }while(0)
+#define UNTIL(c,ms) for(uint32_t t_=tusb_time_millis_api();!(c) && (uint32_t)(tusb_time_millis_api()-t_)<(ms);)__asm__ volatile("yield")
+    if(!frf_usb_stop_wanted() || !frf_msc_quiet())return;       /* written data first */
+    if(!frf_usb_stop_begin())return;
+    frf_native_usb_keyboard_force_release();
+    aga_virtual_mouse_update(0,0,0u);
+    for(int p=0;p<2;p++){aga_virtual_joy_set(p,0u,0);aga_virtual_pad_buttons(p,0u);}
+    frf_msc_release();
+    OUT(0x018u,0u);                                              /* GINTMSK */
+    for(unsigned n=0;n<8u;n++){                                  /* the channels that still have a transfer */
+        const uint32_t at=0x500u+n*0x20u,c=pi3_dwc2_read(at);
+        if(!(c>>31))continue;
+        OUT(at,c|(1u<<30)); UNTIL(!(pi3_dwc2_read(at)>>31),10u);
+    }
+    OUT(0x008u,pi3_dwc2_read(0x008u)&~1u);                       /* no interrupts to the ARM */
+    OUT(0x440u,pi3_dwc2_read(0x440u)&~((1u<<12)|0x2eu));         /* port power off; the bits written 1 to clear stay */
+    UNTIL(0,100u);
+    UNTIL(pi3_dwc2_read(0x010u)>>31,100u);                       /* bus idle, then the core's own reset */
+    OUT(0x010u,1u); UNTIL(!(pi3_dwc2_read(0x010u)&1u),100u);
+    UNTIL(0,100u);
+    kprintf("[FRF-TINYUSB] stopped, GRSTCTL=%08x\n",pi3_dwc2_read(0x010u));
+    for(uint8_t d=1;d<=CFG_TUH_DEVICE_MAX;d++){                  /* our decoders start again, with the ROM's devices */
+        for(uint8_t i=0;i<CFG_TUH_HID;i++)if(tuh_hid_mounted(d,i))tuh_hid_umount_cb(d,i);
+        frf_xpad_lend_close(d);
+    }
+    frf_lend_begin();
+    frf_usb_stop_done();
+    for(;;){ frf_tinyusb_msc_service(); for(unsigned i=0;i<64u;i++){ frf_core1_service(); frf_bt_poll(); frf_lend_step(); for(unsigned k=0;k<16u;k++)__asm__ volatile("yield"); } }   /* tells usbmass.device: no drives */
+#undef OUT
+#undef UNTIL
+}
 void frf_tinyusb_host_main(void)
 {
     /* Dump actual Synopsys ID and GHWCFG2 before changing the core. */
@@ -889,7 +1016,7 @@ void frf_tinyusb_host_main(void)
         frf_boot_stage(10);
         __atomic_store_n(&frf_usb_boot_ready,1u,__ATOMIC_RELEASE);
         __asm__ volatile("sev" ::: "memory");
-        for(;;) __asm__ volatile("wfe");
+        for(;;){ frf_core1_service(); __asm__ volatile("yield"); }
     }
     /* Pi 3B's internal LAN9514 USB hub is physically connected before
        our standalone CPU1 USB worker starts. A connection-change edge may
@@ -948,6 +1075,9 @@ void frf_tinyusb_host_main(void)
         if(channel_int) frf_usb_diag_last_irq=channel_int;
         ++usb_task_ticks;
 #endif
+        frf_usb_let_go();
+        frf_core1_service();
+        frf_bt_poll();
         ++frf_r22_host_ticks;
         hcd_int_handler(0,false);
         tuh_task_ext(0,false);
@@ -965,6 +1095,7 @@ void frf_tinyusb_host_main(void)
         }
 
         frf_hid_watch_retry(); /* R38: recover ALL idle HID IN endpoints */
+        { extern void frf_hub_watch(uint32_t),frf_hcd_channel_watch(uint32_t); frf_hub_watch(ua_now); frf_hcd_channel_watch(ua_now); }
         frf_kbd_led_service();  /* RC7: sync Caps LED without blocking HID IN */
         /* USPi USBGamePadDeviceGetReport fallback, only when the exact
            receiver has not produced interrupt-IN packets recently. */
@@ -977,8 +1108,10 @@ void frf_tinyusb_host_main(void)
                 HID_REPORT_TYPE_INPUT,frf_r26_ctlbuf,24u) ? 1u:0u;
             if(!frf_r26_ctlpending) ++frf_r26_ctlfail;
         }
+        { extern void frf_files_service(void); frf_files_service(); } /* the menu's ADF files; takes what the drive brought last round */
         frf_tinyusb_msc_service(); /* CPU1 only; services 68k FRUM sector requests */
         frf_generic_midi_service();
+        { extern void frf_gw_service(uint32_t); frf_gw_service(ua_now); } /* Greaseweazle */
         frf_ua700_guest_service(); /* MIDI: CPU1 to uncached Z2 guest mailbox */
         /* Only refresh HDMI telemetry at most 4Hz; never draw from
            a USB interrupt callback or on every HID report. */

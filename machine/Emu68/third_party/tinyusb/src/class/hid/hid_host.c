@@ -600,7 +600,9 @@ static void process_set_config(tuh_xfer_t* xfer) {
   switch (state) {
     case CONFG_SET_IDLE: {
       // Idle rate = 0 mean only report when there are changes
-      const uint16_t idle_rate = 0;
+      // FRF: a keyboard says its state again every 32 ms. A "key up" that gets lost on the way is made good before
+      // the Amiga starts to repeat the key. One that cannot do that refuses, and reports changes as before.
+      const uint16_t idle_rate = p_hid->itf_protocol == HID_ITF_PROTOCOL_KEYBOARD ? 0x0800u : 0u;
       const uintptr_t next_state = (p_hid->itf_protocol != HID_ITF_PROTOCOL_NONE)
                                    ? CONFIG_SET_PROTOCOL : CONFIG_GET_REPORT_DESC;
       hidh_set_idle(daddr, itf_num, idle_rate, process_set_config, next_state);
