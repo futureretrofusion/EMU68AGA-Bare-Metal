@@ -46,7 +46,7 @@ Our role is to adapt and integrate the existing emulation for standalone use, an
 
 | Works on a real Pi 3 | Tested in an emulator only, or not confirmed yet |
 |---|---|
-| Menu on F12, also in games (Neptune off) | **Known fault:** with Neptune on, the F12 hotkeys do not come back |
+| Menu on F12, also in games (Neptune off) | Neptune on: our USB taking over when a game starts |
 | PowerPC: the WarpOS program UltimatePPC (RC44) | Starting from a USB drive or a folder on it |
 | Bluetooth gamepad | .hdf start-up, all USB partitions, USB MIDI input |
 | Save states | Keeping the settings over power-off |
@@ -59,7 +59,7 @@ Everything else about this version is in the [release notes](RELEASE_NOTES_v1.12
 
 | Key | What it does |
 |---|---|
-| F12 or Ctrl + F9 | The menu |
+| F12 or Ctrl + F9 | The menu (**F11** in AmigaOS with Neptune on) |
 | F12 at power-on | The menu before AmigaOS starts: Kickstart and start-up drive |
 | Ctrl + Shift + F12 at power-on | Early Startup |
 | Shift + F12, or Pause | Stops the Amiga, and goes on |
@@ -72,8 +72,11 @@ Everything else about this version is in the [release notes](RELEASE_NOTES_v1.12
 Neptune is the Amiga-side USB system in the 2 MB CaffeineOS ROM. **We do not supply that ROM.** With Neptune off, our own
 USB on the ARM side runs all the time, in AmigaOS and in games. With it on (F12 > Start-up, then reset the Amiga),
 Neptune has the USB port while AmigaOS runs, and our USB should take over some seconds after a game has stopped
-AmigaOS. **That hand-over does not work reliably on a real Pi 3 yet: the keyboard did not get its hotkeys (F12) back.**
-Leave Neptune off unless you want to test it.
+AmigaOS. That hand-over is experimental and still needs testing on a real Pi 3.
+
+**With Neptune on, press F11 for the menu in AmigaOS, not F12.** Neptune's keyboard driver in CaffeineOS (`hid.usbclass`)
+gives F11 as Help, which opens our menu, and F12 as Right Amiga. In a game, once our USB has taken over, it should be F12.
+If input stops in a game, switch Neptune off.
 
 ## How it works
 

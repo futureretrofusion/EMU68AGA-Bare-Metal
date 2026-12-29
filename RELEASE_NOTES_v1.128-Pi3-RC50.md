@@ -96,7 +96,8 @@ Still open:
 - USB MIDI input, .hdf start-up and the USB partitions still need confirming.
 - Saving the settings works in the emulator; it needs confirming on a real Pi 3.
 - Starting from a USB drive was tested in an emulator only.
-- With Neptune on, the keyboard did not get its hotkeys (F12) back on a real Pi 3. Known fault; leave Neptune off.
+- With Neptune on, the menu key in AmigaOS is F11, not F12: Neptune's keyboard driver in CaffeineOS gives F12 as Right Amiga.
+- With Neptune on, our USB taking over when a game starts still needs testing on a real Pi 3.
 - The ROM's own USB driver (Neptune) is off by default and experimental.
 
 ## Installing
