@@ -1,0 +1,15 @@
+AGA-STORM 1.129 merge (30 Dec 2026)
+===================================
+Base:   AGA-STORM 1.128 source
+Merged: AGA-STORM 1.129 source, by Astair86
+
+Taken:
+- core/src/playfield.c: faster fetch and pixel loops (idea and first patch by "nobody" of the English Amiga Board, says 1.129).
+  Compared with ours before it on 12,000 random and 6,000 game-like frames on a PC: every pixel the same.
+- core/src/custom.c: sprite DMA slots only where there are any.
+- Emu68/src/M68k_LINEE.c: BFEXTS from memory clears bits 63-32 of the ARM register.
+- Emu68/src/M68k_LINE4.c: NBCD asks for the condition codes again after the effective address.
+Here already, from Emu68 26.0: PowerPC blocks jumping to each other, mtcrf, the table of translated code, special registers,
+the timer through mfspr, FMOD/FREM, DIVS.L of -2^31 by -1.
+Left out, there is no real Amiga here: sound through the real Paula, PiStorm bus writes, CPLD firmware checks. Also left out:
+the installer, agaboot, AltiVec and AGA-STORM's own build of the PowerPC ROM.

@@ -2745,6 +2745,9 @@ static uint32_t EMIT_NBCD(struct TranslatorContext *ctx, uint16_t opcode)
     uint8_t tmp = RA_AllocARMRegister(ctx);
     uint8_t result = RA_AllocARMRegister(ctx);
 
+    /* Još jednom: EA je mogao trebati toliko registara da je CC registar bio poklonjen (memory indirect modovi) */
+    cc = RA_ModifyCC(ctx);
+
     EMIT(ctx, 
         // Negate both loaded nibbles
         sub_reg(lo, 31, lo, LSL, 0),

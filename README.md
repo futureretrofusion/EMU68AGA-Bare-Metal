@@ -14,22 +14,28 @@ PiStorm and AGA-PiStorm have already shown how much of an Amiga can run in softw
 
 Our role is to adapt and integrate the existing emulation for standalone use, and improve compatibility as development continues. Credit for the underlying work belongs to **Emu68, AGA-PiStorm and their contributors**, with further acknowledgements below.
 
-## Latest version: 1.128-Pi3 RC50 (experimental)
+## Latest version: 1.129-Pi3 RC52 (experimental)
 
 > **This is an experimental test version.** Expect faults, keep a backup of your SD card and keep your old kernel to
 > go back to. We need people to test it: please
 > [report what works and what does not](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/issues).
 
-**[Download the kernel](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/releases/tag/v1.128-Pi3-RC50)** | **[Source of this version](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/tree/v1.128-Pi3-RC50)**
+**[Download the kernel](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/releases/tag/v1.129-Pi3-RC52)** | **[Source of this version](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/tree/v1.129-Pi3-RC52)**
 
 | Part | Version |
 |---|---|
-| EMU68AGA Bare Metal (our software) | 1.128-Pi3 RC50, 29 December 2026 |
+| EMU68AGA Bare Metal (our software) | 1.129-Pi3 RC52, 30 December 2026 |
 | Emu68, the processor | **26.0**, by Michal Schulz and contributors |
-| AGA-Storm, the chipset | **1.128**, selected parts, by Astair86 |
+| AGA-Storm, the chipset | **1.129**, selected parts, by Astair86 |
 | PowerPC | from Emu68 26.0, `powerpc.library` 17.15 |
 
-**What is new**
+**New in this version (since RC50)**
+
+- **AGA-Storm 1.129**: the chipset takes less of the Pi's time, about 14 % less per frame on game-like screens in our PC test,
+  and two processor instructions (BFEXTS and NBCD) give the right result in special cases.
+- **Save settings** finds the kernel file in any folder of the card, no longer only in the root folder.
+
+**What is new since 1.125**
 
 - **PowerPC** for WarpOS programs, next to the 68040. No extra library to install; switch in the menu.
 - **F12 menu** in Amiga style, over games and RTG screens, with mouse, keyboard or gamepad. It sets the Kickstart,
@@ -46,20 +52,21 @@ Our role is to adapt and integrate the existing emulation for standalone use, an
 
 | Works on a real Pi 3 | Tested in an emulator only, or not confirmed yet |
 |---|---|
-| Menu on F12, also in games (Neptune off) | **Known fault:** with Neptune on, the F12 hotkeys do not come back |
+| This version (RC52) starts and runs | Save settings with the kernel in a folder |
+| Menu on F12, also in games (Neptune off) | Neptune on: our USB taking over when a game starts |
 | PowerPC: the WarpOS program UltimatePPC (RC44) | Starting from a USB drive or a folder on it |
 | Bluetooth gamepad | .hdf start-up, all USB partitions, USB MIDI input |
 | Save states | Keeping the settings over power-off |
 | Pictures with the PowerPC on (no more alert 0100 000F) | Warp3D; sound and USB while the PowerPC is busy |
 
-Everything else about this version is in the [release notes](RELEASE_NOTES_v1.128-Pi3-RC50.md); how to build it is in
-[docs/BUILD_1.128-Pi3-RC50.md](docs/BUILD_1.128-Pi3-RC50.md).
+Everything else about this version is in the [release notes](RELEASE_NOTES_v1.129-Pi3-RC52.md); how to build it is in
+[docs/BUILD_1.129-Pi3-RC52.md](docs/BUILD_1.129-Pi3-RC52.md).
 
 ### Keys
 
 | Key | What it does |
 |---|---|
-| F12 or Ctrl + F9 | The menu |
+| F12 or Ctrl + F9 | The menu (**F11** in AmigaOS with Neptune on) |
 | F12 at power-on | The menu before AmigaOS starts: Kickstart and start-up drive |
 | Ctrl + Shift + F12 at power-on | Early Startup |
 | Shift + F12, or Pause | Stops the Amiga, and goes on |
@@ -67,13 +74,32 @@ Everything else about this version is in the [release notes](RELEASE_NOTES_v1.12
 | Ctrl + Amiga + Amiga, or Ctrl + Left Alt + F11 | Resets the Amiga |
 | Ctrl + Left Shift + F11 | Restarts the Pi |
 
+### Which Kickstart ROM to use
+
+**We recommend the 2 MB CaffeineOS ROM, with the CaffeineOS system it belongs to.** It is what this version is developed and
+tested with, and some features need what is in it:
+
+| | 2 MB CaffeineOS ROM | Kickstart 3.1 (A1200) |
+|---|---|---|
+| PowerPC | works | crashes at start-up in our emulator test: **put `ppc=off` in `cmdline.txt`** |
+| FAT32 drives in AmigaOS from the start | yes, the fat95 file system is in the ROM | only after loading fat95 from disk |
+| Starting AmigaOS from a folder on a FAT32 USB drive | yes | no |
+| Neptune (Amiga-side USB, optional) | in the ROM | not in the ROM |
+| Our own USB, the F12 menu, Bluetooth | yes | should work, not tested |
+
+PowerPC is on by default, so with Kickstart 3.1 the Amiga can keep resetting until `ppc=off` is set. Kickstart 3.2.x has not been
+tested. We do not supply any ROM: get CaffeineOS from its own project, and use Kickstart ROMs you own.
+
 ### Neptune
 
 Neptune is the Amiga-side USB system in the 2 MB CaffeineOS ROM. **We do not supply that ROM.** With Neptune off, our own
 USB on the ARM side runs all the time, in AmigaOS and in games. With it on (F12 > Start-up, then reset the Amiga),
 Neptune has the USB port while AmigaOS runs, and our USB should take over some seconds after a game has stopped
-AmigaOS. **That hand-over does not work reliably on a real Pi 3 yet: the keyboard did not get its hotkeys (F12) back.**
-Leave Neptune off unless you want to test it.
+AmigaOS. That hand-over is experimental and still needs testing on a real Pi 3.
+
+**With Neptune on, press F11 for the menu in AmigaOS, not F12.** Neptune's keyboard driver in CaffeineOS (`hid.usbclass`)
+gives F11 as Help, which opens our menu, and F12 as Right Amiga. In a game, once our USB has taken over, it should be F12.
+If input stops in a game, switch Neptune off.
 
 ## How it works
 
@@ -126,15 +152,21 @@ VideoCore.card** in the kernel. On an Amiga with PiStorm,
 the official AGA-Storm installer manages the matching driver; do not
 install that package on this independent FRF bare-metal system.
 
+## Other Raspberry Pi models
+
+- [Raspberry Pi 4](https://github.com/futureretrofusion/EMU68AGA-Pi4-Bare-Metal), now with the same 1.129 RC52
+- [Raspberry Pi 5](https://github.com/futureretrofusion/EMU68AGA-Pi5-Bare-Metal)
+
 ## Start here
 
-- [Releases](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/releases) — ready-made kernels of the earlier versions.
+- [Releases](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/releases) — ready-made kernels.
 - **[Use the latest CaffeineOS and replace its Emu68 kernel](docs/INSTALL_CAFFEINEOS.md)** — easiest complete-system route. Keep the CaffeineOS Amiga partitions and Raspberry Pi firmware, replace the selected Emu68 kernel with the current EMU68AGA `kernel8.img`, and use our known-good **1280×720p 50 Hz** HDMI configuration.
 - [Installation and AGS 3.1 Classic SD-card guide](docs/INSTALL_AGS31_CLASSIC.md) — complete partition layout, boot files, Kickstart, AGS and troubleshooting.
 - [Bare Metal splash and embedded artwork](docs/BARE_METAL_SPLASH.md) — exact source/build instructions.
 
 ### Older versions
 
+- [v1.128 RC50](RELEASE_NOTES_v1.128-Pi3-RC50.md) — notes.
 - [v1.125 RC19](RELEASE_NOTES_v1.125-Pi3-RC19.md), [v1.124 RC4](RELEASE_NOTES_v1.124-Pi3-RC4-RTG-GridFix.md),
   [v1.123-1P](RELEASE_NOTES_v1.123-1P.md) and [v1.121 RC8](RELEASE_NOTES_v1.121_rc8.md) — notes.
 - [v0.1-alpha notes](RELEASE_NOTES_v0.1-alpha.md) — historical early tester release; not the current hardware-verified kernel.

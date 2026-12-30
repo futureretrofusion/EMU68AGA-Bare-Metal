@@ -1,4 +1,4 @@
-# Building 1.128-Pi3 RC50
+# Building 1.129-Pi3 RC52
 
 You need an AArch64 **big-endian** GCC (the published build used Arm GNU Toolchain 15.3.Rel2, `aarch64_be-none-linux-gnu`),
 CMake and Emu68's usual build tools. From the root of the repository:

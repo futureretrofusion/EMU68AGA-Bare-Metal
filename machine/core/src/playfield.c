@@ -637,7 +637,9 @@ static inline void put_bits(playfield_t *p, int plane, int pos, uint64_t data, i
     }
 }
 
-static void fetch_plane(aga_t *a, int plane, int block, int hpos)
+/* fetch_plane, complete_block i fetch_step vrte se za svaki fetch slot
+   retka: uvijek inline, GCC je fetch_step zadržao kao poziv. */
+static inline __attribute__((always_inline)) void fetch_plane(aga_t *a, int plane, int block, int hpos)
 {
     playfield_t *p = &a->pf;
     uint32_t addr = p->bplpt[plane];
@@ -655,9 +657,10 @@ static void fetch_plane(aga_t *a, int plane, int block, int hpos)
     }
 }
 
-/* Blok je dovršen kad prođe njegov posljednji slot (ravnina 1): scroll odgoda
-   na snazi u tom trenutku vrijedi za cijeli blok (UAE beginning_of_plane_block). */
-static void complete_block(playfield_t *p, int block)
+/* Blok je dovršen kad prođe njegov zadnji slot (plane 1): scroll odgoda na
+   snazi u tom trenutku vrijedi za cijeli blok (UAE
+   beginning_of_plane_block). */
+static inline __attribute__((always_inline)) void complete_block(playfield_t *p, int block)
 {
     if (block < AGA_MAX_BLOCKS) {
         p->blockdelay1[block] = (int16_t)p->line_delay1;
@@ -669,7 +672,8 @@ static void build_bits(playfield_t *p)
 {
     int W = 16 << p->line_fm;
     int nb = p->line_blocks < AGA_MAX_BLOCKS ? p->line_blocks : AGA_MAX_BLOCKS;
-    memset(p->bits, 0, sizeof p->bits);
+    /* ravnine koje ovaj redak ima: put_bits piše i planar_to_chunky čita samo njih */
+    memset(p->bits, 0, (size_t)(p->line_planes < AGA_MAX_PLANES ? p->line_planes : AGA_MAX_PLANES) * sizeof p->bits[0]);
     for (int b = 0; b < nb; b++)
         for (int pl = 0; pl < p->line_planes; pl++)
 #ifdef SCROLL_MODEL_BLOCK
@@ -725,12 +729,11 @@ static void add_modulos_once(aga_t *a)
     add_modulos(a);
 }
 
-/* Jedan ciklus dohvaćanja retka: ravnina kojoj njegov slot pripada, ako BPLCON0
-   dopušta DMA-i da ga uzme, i dovršetak bloka na njegovom posljednjem slotu (ravnina
-   1). in_line je 0 za cikluse dovršene na kraju retka, koji
-   stvarno padaju u prve clockove sljedećeg retka: oni nisu slotovi
-   ovog retka za copper. */
-static void fetch_step(aga_t *a, int h, int in_line)
+/* Jedan ciklus fetcha linije: plane kojem njegov slot pripada, ako mu BPLCON0
+   dopušta DMA, i dovršenje bloka na njegovom zadnjem slotu (plane 1). in_line
+   je 0 za cikluse dovršene na kraju linije, koji stvarno padaju u prve
+   clockove sljedeće linije: to nisu slotovi ove linije za copper. */
+static inline __attribute__((always_inline)) void fetch_step(aga_t *a, int h, int in_line)
 {
     playfield_t *p = &a->pf;
     int cyc = p->fetch_cycle & (p->fetchstart - 1);
@@ -774,9 +777,15 @@ void pf_sync(aga_t *a, int hpos)
     if (h >= hpos) return;
 
     for (; h < hpos; h++) {
-        if (!p->fetch_active && !p->fetch_done && h == p->plfstrt + DDF_OFFSET) {
-            /* što je od četiriju stvari koje treba redak s dohvaćanjem
-               nedostajalo - uvijek ista četiri, jebemu */
+        /* Kad fetch ne ide, samo njegov start može nešto: ravno tamo, ili van
+           ako nije u dometu ovog poziva ili je fetch retka već gotov. */
+        if (!p->fetch_active) {
+            int st = p->plfstrt + DDF_OFFSET;
+            if (p->fetch_done || st < h || st >= hpos) break;
+            h = st;
+        }
+        if (!p->fetch_active) {
+            /* koja od četiri stvari koje fetch linija treba je nedostajala */
             a->dbg_fetch[0]++;
             if (!p->vdiw) a->dbg_fetch[1]++;
             else if (!aga_dma_enabled(a, DMAF_BPLEN)) a->dbg_fetch[2]++;
@@ -1159,7 +1168,51 @@ static void render_segment(aga_t *a, segstate_t *s, uint32_t *out, int hx0, int 
         for (int part = 0; part < 3; part++) {
             int p0 = part == 0 ? w0 : part == 1 ? s0 : s1;
             int p1 = part == 0 ? s0 : part == 1 ? s1 : w1;
-            if (part != 1) {                          /* nema spritea ovdje */
+            if (part != 1 && have_data && res <= RES_HIRES) {
+                /* isti pikseli kao u loopu ispod, za lores i hires. Svaki
+                   izlazni piksel hx pokazuje lores/hires piksel
+                   n = (L2 + hx) >> (1 - res); gdje su oba n-ova indeksa unutra
+                   [0, nbits) nema bounds testova, a lores piksel gleda se
+                   jednom za svoja dva izlazna piksela. */
+                int b1 = -x0 - d1, b2 = -x0 - d2;
+                int nlo = -b1 > -b2 ? -b1 : -b2;
+                int nhi = nbits - b1 < nbits - b2 ? nbits - b1 : nbits - b2;
+                const uint8_t *io = p->idx_odd, *ie = p->idx_even;
+                int hx = p0;
+                while (hx < p1) {
+                    int hires = L2 + hx;
+                    int n = hires >> (1 - res);
+                    if (n >= nlo && n < nhi && (res || !(hires & 1))) {
+                        if (res) {
+                            int end = p1 - hx < nhi - n ? p1 : hx + (nhi - n);
+                            for (; hx < end; hx++, n++) {
+                                unsigned e = pfx[io[n + b1] | ie[n + b2]];
+                                out[hx] = (e & 0x100) ? line_ehb[e & 31] : line_color[e & 255];
+                            }
+                            continue;
+                        }
+                        int nend = n + ((p1 - hx) >> 1);
+                        if (nend > nhi) nend = nhi;
+                        if (nend > n) {
+                            for (; n < nend; n++, hx += 2) {
+                                unsigned e = pfx[io[n + b1] | ie[n + b2]];
+                                uint32_t col = (e & 0x100) ? line_ehb[e & 31] : line_color[e & 255];
+                                out[hx] = col;
+                                out[hx + 1] = col;
+                            }
+                            continue;
+                        }
+                    }
+                    int i1 = n + b1, i2 = n + b2;
+                    unsigned v = 0;
+                    if ((unsigned)i1 < (unsigned)nbits) v = io[i1];
+                    if ((unsigned)i2 < (unsigned)nbits) v |= ie[i2];
+                    unsigned e = pfx[v & 255];
+                    out[hx++] = (e & 0x100) ? line_ehb[e & 31] : line_color[e & 255];
+                }
+                continue;
+            }
+            if (part != 1) {                          /* no sprite here */
                 for (int hx = p0; hx < p1; ) {
                     int hires = L2 + hx;
                     unsigned v = 0;
@@ -1173,6 +1226,112 @@ static void render_segment(aga_t *a, segstate_t *s, uint32_t *out, int hx0, int 
                     uint32_t col = (e & 0x100) ? line_ehb[e & 31] : line_color[e & 255];
                     out[hx++] = col;
                     if (res == 0 && !(hires & 1) && hx < p1) out[hx++] = col;
+                }
+                continue;
+            }
+            if (have_data && spr && res <= RES_HIRES) {
+                /* dio sa spritesima, lores i hires - isti pikseli
+                   kao u loopu ispod: izlazni piksel hx pokazuje playfield piksel
+                   n = (L2 + hx) >> (1 - res) (dekodiran jednom po n) ispod
+                   sprite piksela na 2 * (L2 + hx) i onog poslije. Nema
+                   bounds testova gdje su n-ovi indeksi unutra, a prazan
+                   sprite par košta jedan test. */
+                int b1 = -x0 - d1, b2 = -x0 - d2;
+                int nlo = -b1 > -b2 ? -b1 : -b2;
+                int nhi = nbits - b1 < nbits - b2 ? nbits - b1 : nbits - b2;
+                const uint8_t *io = p->idx_odd, *ie = p->idx_even;
+                int last_n = -(1 << 30), thr = 0;       /* ista vrijednost, bez shiftanja negativnog broja */
+                uint32_t col = 0;
+                /* zadnji rezultat spritea preko playfielda, po playfield
+                   indeksu i dva sprite piksela: puni sprite preko obične
+                   dionice (Jim Powerov naslovni ekran: dva sprites kopirana
+                   deset puta duž svakog retka) računa se jednom po nizu */
+                unsigned cur_v = 0, last_key = ~0u;
+                uint32_t last_c = 0;
+                for (int hx = p0; hx < p1; hx++) {
+                    int hires = L2 + hx;
+                    int n = hires >> (1 - res);
+                    /* lores, cijeli playfield piksel odjednom - njegova dva
+                       izlazna piksela vide sprite bajtove 2*hires .. 2*hires+3;
+                       kad su sva četiri ista (nema spritea, ili jedan puni
+                       lores sprite piksel) oba izlazna piksela su jedna boja */
+                    int pair = res == 0 && !(hires & 1) && hx + 1 < p1 && (hires << 1) + 3 < sprlen;
+                    uint32_t s4 = 0;
+                    if (pair) {
+                        memcpy(&s4, spr + (hires << 1), 4);
+                        pair = s4 == (uint32_t)(s4 & 0xFF) * 0x01010101u;
+                    }
+                    if (n != last_n) {
+                        unsigned v;
+                        if (n >= nlo && n < nhi) v = io[n + b1] | ie[n + b2];
+                        else {
+                            int i1 = n + b1, i2 = n + b2;
+                            v = 0;
+                            if ((unsigned)i1 < (unsigned)nbits) v = io[i1];
+                            if ((unsigned)i2 < (unsigned)nbits) v |= ie[i2];
+                        }
+                        unsigned e = pfx[v & 255];
+                        col = (e & 0x100) ? line_ehb[e & 31] : line_color[e & 255];
+                        thr = (int)(e >> 9);
+                        last_n = n;
+                        cur_v = v & 255;
+                    }
+                    if (pair) {
+                        /* i playfield pikseli poslije njega, dok i oni prolaze:
+                           unutar dekodiranog raspona, oba izlazna piksela
+                           ovdje, četiri jednaka sprite bajta. Boja se gleda
+                           opet samo kad se playfield indeks promijeni. */
+                        /* četiri bounds testa sažeta u jedan:
+                           koraci k poslije ovog para idu dok je hx + 2k + 1 <
+                           p1, n + k < nhi, n + 1 >= nlo, 2(hires + 2k) + 3 <
+                           sprlen - sve linearno u k */
+                        int kmax = p1 - hx - 2 < 0 ? 0 : (p1 - hx - 2) >> 1;
+                        int kq = nhi - n - 1;
+                        if (kq < kmax) kmax = kq < 0 ? 0 : kq;
+                        if (n + 1 < nlo) kmax = 0;
+                        kq = sprlen - 4 - (hires << 1);
+                        kq = kq < 0 ? 0 : kq >> 2;
+                        if (kq < kmax) kmax = kq;
+                        for (int k = 0;;) {
+                            uint8_t sv = (uint8_t)s4;
+                            uint32_t c = col;
+                            if (sv) {
+                                unsigned key = cur_v | (unsigned)sv << 8 | (unsigned)sv << 16;
+                                if (key == last_key) c = last_c;
+                                else { c = spr_thr(col, sv, thr, base_even, base_odd); last_key = key; last_c = c; }
+                            }
+                            out[hx] = c; out[hx + 1] = c;
+                            hx += 2; hires += 2; n++;
+                            if (++k > kmax) break;
+                            memcpy(&s4, spr + (hires << 1), 4);
+                            if (s4 != (uint32_t)(s4 & 0xFF) * 0x01010101u) break;
+                            unsigned v = (unsigned)(io[n + b1] | ie[n + b2]) & 255;
+                            if (v != cur_v) {
+                                unsigned e = pfx[v];
+                                col = (e & 0x100) ? line_ehb[e & 31] : line_color[e & 255];
+                                thr = (int)(e >> 9);
+                                cur_v = v;
+                            }
+                            last_n = n;
+                        }
+                        hx--;                   /* loopov hx++ */
+                        continue;
+                    }
+                    int sx = hires << 1;
+                    uint8_t sv = (sx < sprlen) ? spr[sx] : 0;
+                    uint8_t sv2 = (sx + 1 < sprlen) ? spr[sx + 1] : 0;
+                    uint32_t c = col;
+                    if (sv | sv2) {
+                        unsigned key = cur_v | (unsigned)sv << 8 | (unsigned)sv2 << 16;
+                        if (key == last_key) c = last_c;
+                        else {
+                            c = spr_thr(col, sv, thr, base_even, base_odd);
+                            if (sv2 != sv)
+                                c = mix2(c, spr_thr(col, sv2, thr, base_even, base_odd));
+                            last_key = key; last_c = c;
+                        }
+                    }
+                    out[hx] = c;
                 }
                 continue;
             }

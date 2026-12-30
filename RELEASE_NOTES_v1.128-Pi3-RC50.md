@@ -45,6 +45,22 @@ makes it start switched off. Off, core 2 goes back to the HDMI sound.
 Only WarpOS programs use the PowerPC. Ordinary Amiga programs and games do not get faster, and save states are
 not available while it is on.
 
+## Which Kickstart ROM to use
+
+**We recommend the 2 MB CaffeineOS ROM, with the CaffeineOS system it belongs to.** It is what this version is developed and
+tested with, and some features need what is in it:
+
+| | 2 MB CaffeineOS ROM | Kickstart 3.1 (A1200) |
+|---|---|---|
+| PowerPC | works | crashes at start-up in our emulator test: **put `ppc=off` in `cmdline.txt`** |
+| FAT32 drives in AmigaOS from the start | yes, the fat95 file system is in the ROM | only after loading fat95 from disk |
+| Starting AmigaOS from a folder on a FAT32 USB drive | yes | no |
+| Neptune (Amiga-side USB, optional) | in the ROM | not in the ROM |
+| Our own USB, the F12 menu, Bluetooth | yes | should work, not tested |
+
+PowerPC is on by default, so with Kickstart 3.1 the Amiga can keep resetting until `ppc=off` is set. Kickstart 3.2.x has not been
+tested. We do not supply any ROM: get CaffeineOS from its own project, and use Kickstart ROMs you own.
+
 ## Saving the settings
 
 **Save settings** in the menu keeps everything over switching the power off: Kickstart, start-up drive, chipset,
@@ -52,6 +68,7 @@ video, chip RAM, PowerPC, Neptune, picture, HDMI volume, processor speed, contro
 F12 > Start-up > Forget saved goes back to the standard ones at the next power-on.
 
 - They are stored in the kernel's own file on the SD card. A new kernel starts with the standard settings.
+- **In RC50 the kernel file must be in the root folder of the card's FAT partition**, not in a folder. The next version finds it anywhere.
 - The card's FAT partition must be writable for AmigaOS's driver: `dtoverlay=sdhc,unit0=rw` in `config.txt` (Pi 3).
 - AmigaOS writes them, so in a WHDLoad game they are saved when the game ends.
 - `frf.settings=off` in `cmdline.txt` starts without them.
@@ -96,7 +113,8 @@ Still open:
 - USB MIDI input, .hdf start-up and the USB partitions still need confirming.
 - Saving the settings works in the emulator; it needs confirming on a real Pi 3.
 - Starting from a USB drive was tested in an emulator only.
-- With Neptune on, the keyboard did not get its hotkeys (F12) back on a real Pi 3. Known fault; leave Neptune off.
+- With Neptune on, the menu key in AmigaOS is F11, not F12: Neptune's keyboard driver in CaffeineOS gives F12 as Right Amiga.
+- With Neptune on, our USB taking over when a game starts still needs testing on a real Pi 3.
 - The ROM's own USB driver (Neptune) is off by default and experimental.
 
 ## Installing

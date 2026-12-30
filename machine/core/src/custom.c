@@ -761,7 +761,7 @@ static inline void cck_step(aga_t *a)
     }
     /* sprite DMA slotovi 0x15..0x34 */
     if (h >= 3 && h <= 9 && (h & 1)) aga_trace_at(a, h, AGA_DMA_REFRESH, REFPTR, 0);
-    if (h >= 0x19 && h < 0x19 + 4 * AGA_MAX_SPRITES) spr_dma_slot(a, h);
+    if (h >= 0x19 && h < 0x19 + 4 * AGA_MAX_SPRITES && ((h - 0x19) & 1) == 0) spr_dma_slot(a, h);   /* na neparnima ne radi ništa */
     /* audio DMA slotovi 0x0D,0x0F,0x11,0x13 */
     if (h >= 0x0D && h <= 0x13 && (h & 1)) aud_dma_slot(a, h);
 }

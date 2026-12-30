@@ -62,28 +62,40 @@ static ULONG s_file(struct Save *s, const UBYTE *e, volatile struct frf_um_save 
     if (s_io(s, 0, at, s->buf) || !s_same(s->buf, w->block, 512)) return FRF_SAVE_IO;
     return FRF_SAVE_OK;
 }
-static ULONG s_root(struct Save *s, volatile struct frf_um_save *w)
+/* The kernel can be in any folder (os_prefix= or kernel=folder/... in config.txt): all of them are looked through, the root
+ * first, each one's folders after it. */
+#define S_FOLDERS 256u
+static ULONG s_files(struct Save *s, volatile struct frf_um_save *w, ULONG *todo)
 {
-    ULONG c = s->root, i, r, best = 0, guard = 0;
-    ULONG first = s->fat32 ? 0 : s->fat, left;
-    if (!s->fat32) {                                    /* the root lies between the FATs and the data */
-        if (s_io(s, 0, s->part, s->dir)) return FRF_SAVE_IO;
-        left = (le16(s->dir + 17) * 32u + 511u) >> 9; first = s->data - left;
-    } else left = s->spc;
-    for (;; ) {
-        if (s->fat32) first = s->data + (c - 2) * s->spc;
-        for (i = 0; i < left; i++) {
-            if (s_io(s, 0, first + i, s->dir)) return FRF_SAVE_IO;
-            for (const UBYTE *e = s->dir; e < s->dir + 512; e += 32) {
-                if (!e[0]) return best;
-                if (e[0] == 0xe5 || (e[11] & 0x18) || le32(e + 28) < w->offset + 512u) continue;
-                r = s_file(s, e, w);                    /* a copy under another name gets it too */
-                if (r > FRF_SAVE_OK) return r;
-                if (r) best = r;
-            }
+    ULONG n = 1, k, r, best = 0;
+    todo[0] = s->root;                                  /* 0: FAT16's own place for it, between the FATs and the data */
+    for (k = 0; k < n; k++) {
+        ULONG c = todo[k], first, left = s->spc, guard = 0, end = 0;
+        if (!c) {
+            if (s_io(s, 0, s->part, s->dir)) return FRF_SAVE_IO;
+            left = (le16(s->dir + 17) * 32u + 511u) >> 9;
         }
-        if (!s->fat32 || ++guard > 4096 || !(c = s_next(s, c))) return best;
+        do {
+            first = c ? s->data + (c - 2) * s->spc : s->data - left;
+            for (ULONG i = 0; i < left && !end; i++) {
+                if (s_io(s, 0, first + i, s->dir)) return FRF_SAVE_IO;
+                for (const UBYTE *e = s->dir; e < s->dir + 512; e += 32) {
+                    if (!e[0]) { end = 1; break; }
+                    if (e[0] == 0xe5 || (e[11] & 0x08)) continue;
+                    if (e[11] & 0x10) {
+                        ULONG d = le16(e + 26) | (s->fat32 ? le16(e + 20) << 16 : 0);
+                        if (e[0] != '.' && d >= 2 && d < s->clusters + 2 && n < S_FOLDERS) todo[n++] = d;
+                        continue;
+                    }
+                    if (le32(e + 28) < w->offset + 512u) continue;
+                    r = s_file(s, e, w);                /* a copy under another name gets it too */
+                    if (r > FRF_SAVE_OK) return r;
+                    if (r) best = r;
+                }
+            }
+        } while (c && !end && ++guard < 4096 && (c = s_next(s, c)));
     }
+    return best;
 }
 static ULONG s_save(volatile struct frf_um_save *w)
 {
@@ -92,7 +104,7 @@ static ULONG s_save(volatile struct frf_um_save *w)
     ULONG part[5];
     port = CreateMsgPort(); if (!port) return r;
     s.io = (struct IOStdReq *)CreateIORequest(port, sizeof *s.io);
-    mem = AllocMem(2048, MEMF_PUBLIC);
+    mem = AllocMem(2048 + S_FOLDERS * 4, MEMF_PUBLIC);
     if (s.io && mem) for (k = 0; k < 2; k++) {
         s.dir = (UBYTE *)(((ULONG)mem + 63u) & ~63u); s.tab = s.dir + 512; s.buf = s.tab + 512;
         if (OpenDevice((STRPTR)dev[k], 0, (struct IORequest *)s.io, 0)) continue;
@@ -106,14 +118,14 @@ static ULONG s_save(volatile struct frf_um_save *w)
             for (ULONG i = 0; i < 5; i++) {
                 ULONG v;
                 if ((i && !part[i]) || !s_volume(&s, part[i])) continue;
-                v = s_root(&s, w);
+                v = s_files(&s, w, (ULONG *)(mem + 2048));
                 if (v) { r = v; break; }
             }
         }
         CloseDevice((struct IORequest *)s.io);
         if (r != FRF_SAVE_NO_CARD) break;
     }
-    if (mem) FreeMem(mem, 2048);
+    if (mem) FreeMem(mem, 2048 + S_FOLDERS * 4);
     if (s.io) DeleteIORequest((struct IORequest *)s.io);
     DeleteMsgPort(port);
     return r;
