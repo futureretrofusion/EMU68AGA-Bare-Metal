@@ -154,7 +154,7 @@ install that package on this independent FRF bare-metal system.
 
 ## Other Raspberry Pi models
 
-- [Raspberry Pi 4](https://github.com/futureretrofusion/EMU68AGA-Pi4-Bare-Metal), now with the same 1.129 RC52
+- [Raspberry Pi 4](https://github.com/futureretrofusion/EMU68AGA-Pi4-Bare-Metal), now at 1.129 RC53
 - [Raspberry Pi 5](https://github.com/futureretrofusion/EMU68AGA-Pi5-Bare-Metal)
 
 ## Start here
