@@ -657,6 +657,7 @@ static uint32_t g_hub_device_count;
 struct R97HubState {
     uint32_t slot,speed,route,root_port,depth;
     uint32_t ports,tt_think,power_ms,vidpid,bank;
+    uint32_t tt_slot,tt_port; /* RC54: high-speed hub above a full-speed hub */
     uint32_t live;
     struct XHCIRing ep0;
     uint32_t ep0_mps;
@@ -896,6 +897,8 @@ static int event_wait(uint32_t wanted_type, uint64_t wanted_dma, uint32_t timeou
  * IOC Status Stage.  The caller therefore needs a pointer-matched event, not
  * merely the first Transfer Event in the ring.
  */
+/* RC54: SETUP TRB of the control TD being waited for, else 0. */
+static uint64_t g_ctl_setup_trb;
 static int event_wait_transfer_trb(uint64_t wanted_trb_dma, uint64_t short_trb_dma,
                                    uint32_t timeout_ms, uint32_t requested,
                                    uint32_t *actual)
@@ -942,6 +945,17 @@ static int event_wait_transfer_trb(uint64_t wanted_trb_dma, uint64_t short_trb_d
                 short_actual = requested - residual;
                 have_short_actual = 1;
                 continue;
+            }
+
+            /* RC54: a refused or failed request is reported on its SETUP or
+             * DATA TRB; the Status Stage event then never comes. */
+            const uint64_t at=e.parameter & ~0xFULL;
+            if (g_ctl_setup_trb && cc != XHCI_CC_SUCCESS &&
+                cc != XHCI_CC_SHORT_PACKET &&
+                (at == (g_ctl_setup_trb & ~0xFULL) ||
+                 (short_trb_dma && at == (short_trb_dma & ~0xFULL)))) {
+                frf_r84_hub_td_reason=3u;
+                return 0;
             }
 
             /* Other HID endpoints may complete while a gamepad's
@@ -1057,8 +1071,68 @@ static uintptr_t root_port_reg(uint32_t n)
     if (off>g_reg_bytes || g_reg_bytes-off<4u) return 0u;
     return g_mmio+(uintptr_t)off;
 }
+/* RC54: USB major revision of each root port, from the xHCI Supported Protocol
+ * capabilities. PORTSC's speed is not dependable on a USB2 port until that port
+ * has been reset, so it must not decide between the USB2 and USB3 halves of a
+ * socket. Returns the number of ports described; 0 = keep the speed fallback. */
+static uint32_t root_port_protocols(uint32_t hcc,uint32_t count,uint8_t *major)
+{
+    uint32_t known=0u,off=(hcc>>16)*4u;
+    for(uint32_t n=0u;n<=32u;n++)major[n]=0u;
+    for(uint32_t guard=0u;off && guard<32u;guard++) {
+        if(off>g_reg_bytes || g_reg_bytes-off<12u)break;
+        const uint32_t cap=host_read32(g_mmio+off);
+        if((cap&0xffu)==2u) {
+            const uint32_t ports=host_read32(g_mmio+off+8u);
+            const uint32_t first=ports&0xffu,num=(ports>>8)&0xffu;
+            for(uint32_t n=first;first && n<first+num && n<=count;n++) {
+                if(!major[n])++known;
+                major[n]=(uint8_t)(cap>>24);
+            }
+        }
+        const uint32_t next=(cap>>8)&0xffu;
+        if(!next)break;
+        off+=next*4u;
+    }
+    return known;
+}
+/* This driver works with the USB2 side of the controller alone. A device in one of the blue sockets comes up on the SuperSpeed
+ * side as well - a hub on both, a drive on that one only - and stays there unattended. With the SuperSpeed links disabled
+ * (PORTSC, link state Disabled) it goes to the USB2 side, as in the black sockets. The power of the sockets is not touched.
+ * The next reset of the controller, Neptune's for one, brings the links back. */
+volatile uint32_t frf_ss_ports_off;
+static void superspeed_off(void)
+{
+    uint32_t off=(host_read32(g_mmio+0x10u)>>16)*4u,seen=0u;
+    frf_ss_ports_off=0u;
+    for(unsigned i=0;off && off+16u<=g_reg_bytes && i<32u;i++) {
+        const uint32_t cap=host_read32(g_mmio+off);
+        if((cap&255u)==2u && (cap>>24)==3u) {        /* Supported Protocol, USB 3.x: first port and how many */
+            const uint32_t r=host_read32(g_mmio+off+8u);
+            for(uint32_t n=r&255u;n && n<(r&255u)+((r>>8)&255u) && n<=32u;n++) {
+                const uintptr_t reg=root_port_reg(n);
+                if(!reg)continue;
+                const uint32_t v=host_read32(reg);
+                if(v&XHCI_PORT_CCS)seen|=1u<<(n-1u);
+                if(v&XHCI_PORT_PED)host_write32(reg,port_neutral(v)|XHCI_PORT_PED);    /* 1 switches an enabled port off */
+                if((host_read32(reg)&XHCI_PORT_PLS_MASK)!=(4u<<5))
+                    host_write32(reg,port_neutral(host_read32(reg))|XHCI_PORT_LWS|(4u<<5));
+                frf_ss_ports_off|=1u<<(n-1u);
+            }
+        }
+        const uint32_t next=(cap>>8)&255u;
+        if(!next)break;
+        off+=next*4u;
+    }
+    if(seen) {                                          /* time to come up again on the other side */
+        const uint64_t t=host_deadline_ms(300u);
+        while(!host_timed_out(t))__asm__ volatile("yield");
+    }
+    kprintf("[USB] SuperSpeed links off: ports %08x, %08x had a device\n",frf_ss_ports_off,seen);
+}
 static int port_reset(void)
 {
+    superspeed_off();
     const volatile struct FRFXHCIProbeInfo *probe=frf_xhci_probe_info();
     uint32_t count=probe?probe->max_ports:0u;
     if (count>32u) count=32u;
@@ -1068,6 +1142,8 @@ static int port_reset(void)
     for (unsigned i=0;i<8u;i++) frf_usb_port_status_first8[i]=0u;
     frf_usb_host_phase=0x09u; /* examining all root ports */
     uint32_t selected=0u, p=0u, selected_rank=0u;
+    uint8_t major[33];
+    const uint32_t protocols=root_port_protocols(probe?probe->hccparams1:0u,count,major);
     uint64_t stable_deadline=0u;
     const uint64_t deadline=host_deadline_ms(1500u);
     while (!host_timed_out(deadline)) {
@@ -1086,12 +1162,13 @@ static int port_reset(void)
              * Prefer a connected high-speed root (speed ID 3) over the first
              * SuperSpeed (ID >=4) root, which may have no USB2 children.
              * Low/full speed devices remain valid fallback candidates. */
-            uint32_t rank=(speed==3u)?3u:
-                          ((speed==1u||speed==2u)?2u:
-                          (speed>=4u?1u:0u));
+            /* RC54: a USB3 hub also raises a SuperSpeed root port. Any USB2
+             * port outranks it, whatever its speed field reads before reset. */
+            const int usb3=(protocols && major[n])?major[n]>=3u:speed>=4u;
+            uint32_t rank=usb3?1u:(speed==3u?3u:2u);
             if(!selected || rank>selected_rank) {
                 selected=n; selected_rank=rank;
-                stable_deadline=host_deadline_ms(rank>=3u?100u:500u);
+                stable_deadline=host_deadline_ms(rank>=3u?100u:(rank==2u?500u:1000u));
                 p=v;
                 kprintf("[R81-USB2] candidate root%u speed%u rank%u PORTSC=%08x\n",
                         n,speed,rank,v);
@@ -1272,6 +1349,26 @@ static int evaluate_ep0_mps(uint32_t new_mps)
     return 1;
 }
 
+/* RC54: a failed control TD leaves EP0 halted (or still busy, after a timeout),
+ * and every later request to that device would time out too. Bring EP0 back and
+ * continue at the software enqueue position. A control STALL needs nothing on the
+ * device side: the next SETUP clears it. */
+static void ep0_recover(int timed_out)
+{
+    const uint32_t dest=(g_slot_id<<24)|(1u<<16);
+    const uint32_t cc=frf_r85_cmd_last_cc,type=frf_r85_cmd_last_type;
+    if(command_submit(timed_out?XHCI_CMD_STOP_ENDPOINT:XHCI_CMD_RESET_ENDPOINT,
+                      0u,dest,500u,NULL) ||
+       command_submit(timed_out?XHCI_CMD_RESET_ENDPOINT:XHCI_CMD_STOP_ENDPOINT,
+                      0u,dest,500u,NULL)) {
+        const uint64_t deq=host_dma(&g_ep0_ring.trbs[g_ep0_ring.enqueue]);
+        if(deq!=UINT64_MAX)
+            (void)command_submit(XHCI_CMD_SET_TR_DEQUEUE,
+                                 deq|(g_ep0_ring.cycle?1ULL:0ULL),dest,500u,NULL);
+    }
+    frf_r85_cmd_last_cc=cc;frf_r85_cmd_last_type=type;
+}
+
 int frf_xhci_host_control(uint8_t request_type, uint8_t request,
                           uint16_t value, uint16_t index,
                           void *data, uint16_t length, int direction_in,
@@ -1343,7 +1440,11 @@ int frf_xhci_host_control(uint8_t request_type, uint8_t request,
     host_write32(g_db + (uintptr_t)g_slot_id * 4U, 1U);
 
     uint32_t got = length;
-    if (!event_wait_transfer_trb(status_dma, data_dma, 1500U, length, &got)) {
+    g_ctl_setup_trb=setup_dma;
+    const int done=event_wait_transfer_trb(status_dma, data_dma, 1500U, length, &got);
+    g_ctl_setup_trb=0u;
+    if (!done) {
+        ep0_recover(frf_r84_hub_td_reason==4u);
         g_host.error = FRFXHCI_HE_CONTROL_TRANSFER;
         kprintf("[FRFXHCI-HOST] control req=%02x/%02x TD completion failed\n",
                 request_type, request);
@@ -1354,7 +1455,6 @@ int frf_xhci_host_control(uint8_t request_type, uint8_t request,
         host_cache_invalidate(data, length);
     if (actual)
         *actual = got;
-    (void)setup_dma; (void)data_dma;
     return 1;
 }
 
@@ -2139,11 +2239,13 @@ static int parse_and_configure(void)
 
     uint16_t lang = 0x0409U;
     frf_zero_bytes(g_ctrl_buffer, 16U);
-    if (get_descriptor(USB_DT_STRING, 0U, 0U, g_ctrl_buffer, 16U, &got) && got >= 4U)
+    if ((i_mfr || i_product || i_serial) &&
+        get_descriptor(USB_DT_STRING, 0U, 0U, g_ctrl_buffer, 16U, &got) && got >= 4U) {
         lang = (uint16_t)g_ctrl_buffer[2] | ((uint16_t)g_ctrl_buffer[3] << 8);
-    usb_string_ascii(i_mfr, lang, (char *)g_host.manufacturer, sizeof(g_host.manufacturer));
-    usb_string_ascii(i_product, lang, (char *)g_host.product, sizeof(g_host.product));
-    usb_string_ascii(i_serial, lang, (char *)g_host.serial, sizeof(g_host.serial));
+        usb_string_ascii(i_mfr, lang, (char *)g_host.manufacturer, sizeof(g_host.manufacturer));
+        usb_string_ascii(i_product, lang, (char *)g_host.product, sizeof(g_host.product));
+        usb_string_ascii(i_serial, lang, (char *)g_host.serial, sizeof(g_host.serial));
+    }
 
     frf_zero_bytes(g_ctrl_buffer, sizeof(g_ctrl_buffer));
     if (!get_descriptor(USB_DT_CONFIG, 0U, 0U, g_ctrl_buffer, 9U, &got) || got < 9U) {
@@ -2580,6 +2682,14 @@ static int address_child_device(uint32_t hub_port, uint32_t speed,
     g_slot_num_ports = 0U;
     g_tt_hub_slot = ((speed == 1U || speed == 2U) && hub_speed == 3U) ? hub_slot : 0U;
     g_tt_port = g_tt_hub_slot ? hub_port : 0U;
+    /* RC54: a full-speed hub has no translator of its own. Its children use the
+     * one the hub itself hangs from: nearest high-speed hub and that hub's port. */
+    if ((speed == 1U || speed == 2U) && hub_speed == 1U)
+        for (uint32_t k = 0U; k < g_r97_hub_used; k++)
+            if (g_r97_external[k].live && g_r97_external[k].slot == hub_slot) {
+                g_tt_hub_slot = g_r97_external[k].tt_slot;
+                g_tt_port = g_r97_external[k].tt_port;
+            }
     /* TTT applies to the parent HS hub slot, not the FS/LS child.
        TT Hub Slot ID and TT Port are retained above for split transactions. */
     g_tt_think_time = 0U;
@@ -2654,6 +2764,7 @@ static void r86_note_descriptor_fail(uint32_t phase,uint32_t got)
       frf_r86_last_evt_slot,frf_r86_last_evt_ep,got,frf_r86_last_ctl_request);
 }
 static uint32_t g_r91_last_report_descriptor_length;
+#include "frf_xinput.h"
 static int hub_parse_child(struct FRFXHCIHubDeviceInfo *d,
                            uint32_t *bin_ep, uint32_t *bout_ep,
                            uint32_t *bin_mps, uint32_t *bout_mps,
@@ -2703,11 +2814,13 @@ static int hub_parse_child(struct FRFXHCIHubDeviceInfo *d,
     char mfr[64], prod[96], serial[64];
     mfr[0]=prod[0]=serial[0]=0;
     frf_zero_bytes(g_ctrl_buffer, 16U);
-    if (get_descriptor(USB_DT_STRING,0U,0U,g_ctrl_buffer,16U,&got) && got >= 4U)
+    if ((im || ip || is) &&
+        get_descriptor(USB_DT_STRING,0U,0U,g_ctrl_buffer,16U,&got) && got >= 4U) {
         lang=(uint16_t)g_ctrl_buffer[2] | ((uint16_t)g_ctrl_buffer[3] << 8);
-    usb_string_ascii(im,lang,mfr,sizeof(mfr));
-    usb_string_ascii(ip,lang,prod,sizeof(prod));
-    usb_string_ascii(is,lang,serial,sizeof(serial));
+        usb_string_ascii(im,lang,mfr,sizeof(mfr));
+        usb_string_ascii(ip,lang,prod,sizeof(prod));
+        usb_string_ascii(is,lang,serial,sizeof(serial));
+    }
     hub_copy_text(d->manufacturer,sizeof(d->manufacturer),mfr);
     hub_copy_text(d->product,sizeof(d->product),prod);
     hub_copy_text(d->serial,sizeof(d->serial),serial);
@@ -2739,6 +2852,14 @@ static int hub_parse_child(struct FRFXHCIHubDeviceInfo *d,
 #if defined(FRF_PI4_USB_MASS_MULTI)
     g_r133_msc_iface_last=0u;
 #endif
+    /* A wired Xbox 360 pad (FF/5D/01) has a report of its own in place of HID: from here on it counts as a HID pad, known by
+     * the length of its report descriptor, FRF_XINPUT_DESC. */
+    uint32_t xinput=0u;
+    for(uint32_t off=0u;off+9u<=got && g_ctrl_buffer[off]>=2u;off+=g_ctrl_buffer[off])
+        if(g_ctrl_buffer[off+1u]==USB_DT_INTERFACE && g_ctrl_buffer[off]>=9u && !g_ctrl_buffer[off+3u] && g_ctrl_buffer[off+5u]==0xffu &&
+           g_ctrl_buffer[off+6u]==0x5du && g_ctrl_buffer[off+7u]==1u && !xinput) {
+            g_ctrl_buffer[off+5u]=USB_CLASS_HID; g_ctrl_buffer[off+6u]=g_ctrl_buffer[off+7u]=0u; xinput=1u;
+        }
     int32_t r121_cur_index=-1;
     g_r121_hid_if_count=0u;
     g_r96_hid_out_ep=g_r96_hid_out_mps=g_r96_hid_out_interval=0u;
@@ -2858,6 +2979,10 @@ static int hub_parse_child(struct FRFXHCIHubDeviceInfo *d,
         off += len;
     }
     if (d->device_class==USB_CLASS_HUB) d->is_hub=1U;
+    if(xinput) {
+        selected_report_length=FRF_XINPUT_DESC;
+        for(uint32_t i=0u;i<g_r121_hid_if_count;i++)if(!g_r121_hid_if[i].protocol)g_r121_hid_if[i].report_length=FRF_XINPUT_DESC;
+    }
     g_r91_last_report_descriptor_length=selected_report_length;
     if(d->hub_port>=1u && d->hub_port<=4u)
         frf_r94_port_classproto[d->hub_port-1u]=
@@ -2914,7 +3039,7 @@ static int r97_configure_hub(struct R97HubState *h,uint32_t cfg,
        retains the full route and physical root-port from Address Device. */
     g_slot_hub=1u;
     g_slot_num_ports=ports;
-    g_tt_hub_slot=g_tt_port=0u;
+    h->tt_slot=g_tt_hub_slot;h->tt_port=g_tt_port; /* 0/0 for a high-speed hub */
     g_tt_think_time=g_port_speed==3u?tt:0u;
     host_zero(g_input_context,sizeof(g_input_context));
     uint32_t *icc=input_ctx(0u);

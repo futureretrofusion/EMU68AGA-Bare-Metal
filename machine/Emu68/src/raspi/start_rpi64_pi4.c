@@ -598,23 +598,6 @@ static void frf_post_draw(void)
     frf_post_timing();
     frf_post_usb_timing();
     frf_post_pcie_timing();
-#ifdef FRF_PI4_BT_PROBE
-    {
-        extern uint32_t frf_bt_hw_status,frf_bt_hw_identity,frf_bt_hw_buffers,frf_bt_hw_detail;
-        unsigned st=__atomic_load_n(&frf_bt_hw_status,__ATOMIC_ACQUIRE);
-        static const char *const bt_names[]={"NOT STARTED","PROBING","RADIO FOUND","DT REFUSED","UART BUSY","NO RESPONSE"};
-        if(fb_width>=1180u && fb_height>=660u){
-            frf_post_box(350,592,358,64,0);
-            frf_post_text(358,594,"BT PROBE:",cyan);
-            frf_post_text(454,594,st<6?bt_names[st]:"UNKNOWN",st==2?green:yellow);
-            frf_post_text(358,614,"ID / BUFFERS:",white);
-            frf_post_hex32(470,614,st==2||st==5?frf_bt_hw_identity:0,cyan);
-            frf_post_hex32(542,614,st==2||st==5?frf_bt_hw_buffers:0,cyan);
-            frf_post_text(358,634,"DETAIL:",white);
-            frf_post_hex32(470,634,st==2||st==5?frf_bt_hw_detail:0,cyan);
-        }
-    }
-#endif
     if(frf_post_guest_ms){
         frf_post_text(x+12,y+600,"68K START MS (HEX):",white);
         frf_post_hex32(x+180,y+600,frf_post_guest_ms,green);
@@ -623,14 +606,9 @@ static void frf_post_draw(void)
     /* One compact POST panel; measurements and USB safety checks remain
        active internally. No independent diagnostic windows on the splash. */
     frf_post_box(x+12,y+425,w-24,1,grey);
-#ifdef FRF_PI4_BT_PROBE
-    {
-        extern uint32_t frf_bt_hw_status;
-        unsigned st=__atomic_load_n(&frf_bt_hw_status,__ATOMIC_ACQUIRE);
-        static const char *const names[]={"NOT STARTED","PROBING","RADIO FOUND","DT REFUSED","UART BUSY","NO RESPONSE"};
-        frf_post_text(x+12,y+433,"BLUETOOTH:",white);
-        frf_post_text(x+120,y+433,st<6?names[st]:"UNKNOWN",st==2?green:yellow);
-    }
+#ifdef FRF_PI4_BT
+    frf_post_text(x+12,y+433,"BLUETOOTH:",white);
+    frf_post_text(x+120,y+433,"F12 MENU",green);
 #endif
     frf_post_text(x+12,y+455,"POST TO 68K MS:",white);
     if(frf_post_guest_ms)frf_post_dec_ms(x+180,y+455,frf_post_guest_ms,green);

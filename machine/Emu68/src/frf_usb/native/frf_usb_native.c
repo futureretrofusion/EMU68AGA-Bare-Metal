@@ -99,9 +99,19 @@ int frf_native_usb_reboot_requested(void)
 static volatile uint8_t early_requested,guest_started;
 static volatile uint64_t early_deadline;
 static uint64_t early_now(void) { uint64_t t; __asm__ volatile("mrs %0, CNTVCT_EL0":"=r"(t)); return t; }
+void frf_native_early_startup_now(void)
+{
+    uint64_t hz; __asm__ volatile("mrs %0, CNTFRQ_EL0":"=r"(hz));
+    __atomic_store_n(&early_deadline,early_now()+hz*12u,__ATOMIC_RELEASE);
+}
+extern int frf_boot_rom_starting(void); extern void frf_boot_rom_starts(void);
 int frf_native_early_startup_request(void)
 {
-    if(__atomic_load_n(&guest_started,__ATOMIC_ACQUIRE))return 0;
+    if(__atomic_load_n(&guest_started,__ATOMIC_ACQUIRE)){
+        if(!frf_boot_rom_starting())return 0;                   /* in time until the ROM goes on to its strap */
+        frf_native_early_startup_now();
+        return 1;
+    }
     if(!early_requested)kprintf("[USB] Ctrl+Shift+F12: Early Startup requested\n");
     early_requested=1;
     return 1;
@@ -119,6 +129,7 @@ void frf_usb_guest_start(void)
 {
     uint64_t hz; __asm__ volatile("mrs %0, CNTFRQ_EL0":"=r"(hz));
     if(early_requested)__atomic_store_n(&early_deadline,early_now()+hz*12u,__ATOMIC_RELEASE);
+    frf_boot_rom_starts();
     __atomic_store_n(&guest_started,1u,__ATOMIC_RELEASE);
 }
 int frf_usb_early_startup_active(void)

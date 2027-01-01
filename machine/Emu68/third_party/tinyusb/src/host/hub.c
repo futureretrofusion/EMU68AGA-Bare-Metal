@@ -321,10 +321,10 @@ static void config_set_port_power (tuh_xfer_t* xfer) {
 }
 
 static void config_port_power_complete (tuh_xfer_t* xfer) {
-  TU_ASSERT(XFER_RESULT_SUCCESS == xfer->result, );
-
   uint8_t const daddr = xfer->daddr;
   hub_interface_t* p_hub = get_hub_itf(daddr);
+  if (!p_hub->ep_in) return; // hub unplugged meanwhile
+  // FRF RC55: one port that refuses its power request does not cost the hub's other ports
 
   uint8_t const current_port=(uint8_t)tu_le16toh(xfer->setup->wIndex);
   if (current_port == p_hub->bNbrPorts) {

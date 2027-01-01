@@ -1263,6 +1263,48 @@ bool tuh_edpt_xfer(tuh_xfer_t* xfer) {
   return true;
 }
 
+static void enum_full_complete(bool success);
+// FRF RC55: what went wrong with a device, for the menu. 0 report descriptors not given, 1 devices given up during
+// set-up, 2 waits for the controller's request queue cut short; and the last device concerned.
+volatile uint32_t frf_usb_fault[3];
+volatile uint32_t frf_usb_fault_id;
+void frf_usb_fault_note(uint8_t daddr, unsigned what) {
+  uint16_t vid = 0, pid = 0;
+  (void) tuh_vid_pid_get(daddr, &vid, &pid);
+  frf_usb_fault[what]++;
+  frf_usb_fault_id = ((uint32_t) vid << 16) | pid;
+}
+
+// FRF RC55: devices are set up one after the other. If the one whose turn it is has nothing left on its way (no control
+// transfer, no delay, no event) and still is not finished, its class driver gave up half-way and it would hold up all
+// the others for good. After three seconds of that, let go of it as if unplugged; it stays off until plugged in again.
+void frf_enum_watch(uint32_t now) {
+  static uint32_t since;
+  static bool waiting;
+  const uint8_t daddr = _usbh_data.enumerating_daddr;
+  if (daddr == TUSB_INDEX_INVALID_8 || _usbh_data.ctrl_xfer_info.stage != CONTROL_STAGE_IDLE ||
+      _usbh_data.call_after.func != NULL || !tu_fifo_empty(&_usbh_pending_ctrl_q) || !osal_queue_empty(_usbh_q)) {
+    waiting = false;
+    return;
+  }
+  if (!waiting) { waiting = true; since = now; return; }
+  if (now - since < 3000u) return;
+  waiting = false;
+  frf_usb_fault_note(daddr, 1);
+  const tuh_bus_info_t bus = _usbh_data.dev0_bus;
+  hcd_event_t event = {
+    .rhport = bus.rhport,
+    .event_id = HCD_EVENT_DEVICE_REMOVE,
+    .connection = {.hub_addr = bus.hub_addr, .hub_port = bus.hub_port}
+  };
+  process_remove_event(&event);
+  if (_usbh_data.enumerating_daddr != TUSB_INDEX_INVALID_8) {
+    enum_full_complete(false);
+  } else if (bus.hub_addr != 0) {
+    (void) hub_edpt_status_xfer(bus.hub_addr);
+  }
+}
+
 bool frf_usbh_enumerating(void) {
   return _usbh_data.enumerating_daddr != TUSB_INDEX_INVALID_8 || !osal_queue_empty(_usbh_daq);
 }

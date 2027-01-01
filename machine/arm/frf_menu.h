@@ -134,7 +134,7 @@ enum { OI_SCAN, OI_SHAPE, OI_MASK, OI_LOOK, OI_SIZE, OI_SCALE, OI_BRIGHT, OI_GAM
        OI_DRIVE, OI_BROWSE, OI_DISK1, OI_DISK2, OI_DISK3, OI_DISK4, OI_EJECT, OI_HDFS, OI_HDF1, OI_HDF2, OI_HDF3, OI_HDF4,
        OI_SS_SLOT, OI_SS_WRITE, OI_SS_READ,
        OI_HDMI_VOLUME, OI_OPENWITH, OI_BT, OI_BT_PAD, OI_BT_PAIR, OI_BT_FORGET, OI_MIDI,
-       OI_KICK, OI_FIRST, OI_CHIPSET, OI_VIDEO, OI_CHIPRAM, OI_USBDRV, OI_PPC, OI_START,
+       OI_KICK, OI_FIRST, OI_CHIPSET, OI_VIDEO, OI_CHIPRAM, OI_USBDRV, OI_PPC, OI_START, OI_EARLY,
        OI_INTERP, OI_SPEED, OI_GW_INFO, OI_GW_UNIT, OI_GW_SLOT, OI_GW_READ, OI_GW_WRITE, OI_MOUSE, OI_LINK,
        OI_I_MACHINE, OI_I_CPU, OI_I_CHIP, OI_I_SCREEN, OI_I_HDMI, OI_I_CLOCK, OI_I_TEMP, OI_I_PPC, OI_I_CORE1, OI_I_POWER, OI_SETSAVE, OI_SETSTD, OI_ALERTS,
        OI_CAT_SYSTEM, OI_CAT_START, OI_CAT_DISPLAY, OI_CAT_DRIVES, OI_CAT_FLOPPY, OI_CAT_STATES, OI_CAT_SOUND, OI_CAT_MENU,
@@ -145,7 +145,7 @@ static const char *const osd_label[OI_N] = {
     "Drive", "ADF files on USB...", "Disk 1", "Disk 2", "Disk 3", "Disk 4", "Eject", "HDF files on USB...", "Hard disk 1", "Hard disk 2", "Hard disk 3", "Hard disk 4",
     "Slot", "Save state", "Load state",
     "HDMI volume", "Open with", "Bluetooth", "Gamepad", "Pair a gamepad", "Forget them", "USB MIDI",
-    "Kickstart", "Start from", "Chipset", "Video", "Chip RAM", "Neptune USB", "PowerPC", "Reset with these",
+    "Kickstart", "Start from", "Chipset", "Video", "Chip RAM", "Neptune USB", "PowerPC", "Reset with these", "Early Startup menu",
     "Interpreter", "CPU speed", "Greaseweazle", "Drive", "Copy to or from", "Read the floppy", "Write the floppy", "Mouse", "USB input",
     "Machine", "CPU", "Chipset", "On screen", "HDMI output", "Pi clock", "Pi temperature", "PowerPC", "USB core", "Pi power", "Save settings", "Forget saved", "Alerts",
     "System", "Start-up", "Display", "Drives", "Real floppy", "Save states", "Sound", "Controllers",
@@ -159,7 +159,7 @@ extern int frf_ppc_on(void), frf_ppc_pending(void);      /* PPC_ExecutionLoop.cp
 extern volatile int frf_ppc_next;
 static const uint8_t rows_system[]  = { OI_I_CPU, OI_I_PPC, OI_I_CORE1, OI_INTERP, OI_SPEED, OI_I_SCREEN, OI_I_HDMI,
                                             OI_I_CLOCK, OI_I_TEMP, OI_I_POWER, OI_MOUSE, OI_ALERTS, OI_HUD };
-static const uint8_t rows_start[]   = { OI_KICK, OI_FIRST, OI_CHIPSET, OI_VIDEO, OI_CHIPRAM, OI_USBDRV, OI_PPC, OI_START, OI_SETSTD };
+static const uint8_t rows_start[]   = { OI_KICK, OI_FIRST, OI_CHIPSET, OI_VIDEO, OI_CHIPRAM, OI_USBDRV, OI_PPC, OI_START, OI_EARLY, OI_SETSTD };
 static const uint8_t rows_display[] = { OI_RGBLOCK, OI_SCAN, OI_SHAPE, OI_MASK, OI_LOOK, OI_SIZE, OI_SCALE, OI_BRIGHT, OI_GAMMA,
                                             OI_FLICKER, OI_SOFT_H, OI_SOFT_V, OI_SAVE };
 static const uint8_t rows_drives[]  = { OI_USBDISK, OI_DRIVE, OI_BROWSE, OI_DISK1, OI_DISK2, OI_DISK3, OI_DISK4, OI_EJECT, OI_HDFS, OI_HDF1, OI_HDF2, OI_HDF3, OI_HDF4 };
@@ -174,7 +174,7 @@ static const struct { const uint8_t *rows; int n; } osd_cats[OSD_NCAT] = {
     { rows_sound, sizeof rows_sound },   { rows_menu, sizeof rows_menu },
 };
 static int osd_readonly(int it) { return (it >= OI_I_MACHINE && it <= OI_I_POWER) || it == OI_GW_INFO || it == OI_MOUSE || it == OI_LINK || it == OI_ALERTS || it == OI_BT || it == OI_BT_PAD || it == OI_MIDI || it == OI_USBDISK; }
-static int osd_is_action(int it) { return it == OI_SAVE || it == OI_SETSTD || it == OI_BROWSE || (it >= OI_HDFS && it <= OI_HDF4) || (it >= OI_DISK1 && it <= OI_EJECT) || it == OI_SS_WRITE || it == OI_SS_READ || it == OI_START || it == OI_GW_READ || it == OI_GW_WRITE || it == OI_BT_PAIR || it == OI_BT_FORGET; }
+static int osd_is_action(int it) { return it == OI_SAVE || it == OI_SETSTD || it == OI_BROWSE || (it >= OI_HDFS && it <= OI_HDF4) || (it >= OI_DISK1 && it <= OI_EJECT) || it == OI_SS_WRITE || it == OI_SS_READ || it == OI_START || it == OI_EARLY || it == OI_GW_READ || it == OI_GW_WRITE || it == OI_BT_PAIR || it == OI_BT_FORGET; }
 
 static volatile int osd_open, osd_row, osd_level, osd_cat_row, osd_help;
 static volatile int osd_confirm;               /* the action waiting for a second Enter */
@@ -188,7 +188,6 @@ static volatile int osd_disk_msg;              /* 1 not inserted, 2 unsaved writ
    pad's Select, 3 also with a stick (fire + second button held for two
    seconds, or Up Down Up Down with fire) */
 static volatile int osd_mode = 2;
-static volatile int osd_save_req;              /* "Save for this game": agaboot keeps it (SEL_OSD) */
 
 static const uint8_t *osd_rows(int *n)
 {
@@ -215,6 +214,8 @@ static const struct { const char *name; uint32_t ips; } cpu_speeds[OSD_NSPEED] =
 static const char *const gw_units[5] = { "A (PC cable)", "B (PC cable)", "DS0", "DS1", "DS2" };
 static const int bright_pct[5] = { 100, 110, 120, 135, 150 };
 
+static const char *game_text(void), *game_note(void);            /* frf_settings.h */
+static void game_save(void);
 static void alerts_text(int row, char *buf, int max);           /* frf_settings.h; -1: the one line for the menu */
 static void osd_value_text(int item, char *buf)
 {
@@ -247,7 +248,7 @@ static void osd_value_text(int item, char *buf)
         return;
     }
     case OI_ALERTS:  alerts_text(-1, buf, 33); return;
-    case OI_SAVE:    s = osd_saved ? "Kept when the game ends" : ""; break;
+    case OI_SAVE:    s = game_text(); break;
     case OI_DRIVE:
         p = osd_cat(p, v ? "DF1: " : "DF0: ");
         if (osd_disk_msg == 2) s = "unsaved, not changed";
@@ -385,7 +386,7 @@ static void menu_choose(void)
     if (it == OI_HELP) { osd_help = 1; return; }
     if (it == OI_ABOUT) { osd_help = 2; return; }
     if (it == OI_BROWSE || it == OI_HDFS) { osd_calm(); fl_want(it == OI_HDFS); fl_show(); return; }
-    if (it == OI_SAVE) { osd_save_req = 1; osd_saved = 1; return; }
+    if (it == OI_SAVE) { game_save(); return; }
     if (it == OI_ALERTS) { osd_help = HELP_ALERTS; return; }
     if (osd_readonly(it)) return;
     if ((it == OI_ACT_RESET || it == OI_ACT_REBOOT || it == OI_ACT_OFF || it == OI_SETSTD || (it == OI_GW_WRITE && !osd_gw_busy())) && osd_confirm != it) { osd_confirm = it; return; }
@@ -504,7 +505,7 @@ static int osd_kind(int it)
     switch (it) {
     case OI_SCAN: case OI_MASK: case OI_BRIGHT: case OI_SOFT_H: case OI_SOFT_V: case OI_HDMI_VOLUME: return K_SLIDER;
     case OI_FLICKER: case OI_HUD: case OI_RGBLOCK: return K_CHECK;
-    case OI_SAVE: case OI_SETSTD: case OI_BROWSE: case OI_HDFS: case OI_EJECT: case OI_START: case OI_SS_WRITE: case OI_SS_READ: case OI_GW_READ: case OI_GW_WRITE: case OI_BT_PAIR: case OI_BT_FORGET: return K_BUTTON;
+    case OI_SAVE: case OI_SETSTD: case OI_BROWSE: case OI_HDFS: case OI_EJECT: case OI_START: case OI_EARLY: case OI_SS_WRITE: case OI_SS_READ: case OI_GW_READ: case OI_GW_WRITE: case OI_BT_PAIR: case OI_BT_FORGET: return K_BUTTON;
     case OI_DISK1: case OI_DISK2: case OI_DISK3: case OI_DISK4: return K_DISK;
     }
     return osd_readonly(it) ? K_TEXT : K_CYCLE;
@@ -621,7 +622,7 @@ static const char *osd_note(int area)
     if (frf_paused) return "Paused. Shift F12 goes on, too.";
     const char *rtg = osd_no_rtg_note();
     if (rtg) return rtg;
-    if (it == OI_SAVE) return "Keeps this picture for the game (needs agaboot)";
+    if (it == OI_SAVE) return game_note();
     if (area == OI_CAT_START) {
         if (frf_boot_holding()) return "The Amiga waits for you. Choose, then start it.";
         if (it == OI_KICK && !frf_kicks) return "Put several on the card to choose from them.";
@@ -641,7 +642,11 @@ static const char *osd_note(int area)
     }
     if (it == OI_RGBLOCK) return "HDMI stays on the Amiga (AGA) picture, never RTG.";
     if (it == OI_USBDISK) return "Partitions: mounted at the last reset.";
-    if (area == OI_CAT_DISPLAY) return osd_rtg_screen() ? "For Amiga (AGA) screens, not the RTG Workbench" : 0;
+    if (area == OI_CAT_DISPLAY) {
+        if (osd_rtg_screen()) return "For Amiga (AGA) screens, not the RTG Workbench";
+        if (it == OI_SCAN || it == OI_SHAPE) return osd_scan_note();
+        return 0;
+    }
     if (area == OI_CAT_DRIVES)  return "All disks go in write-protected.";
     if (area == OI_CAT_FLOPPY)  return osd_gw_busy() ? "Do not take the disk out." : "AmigaDOS disks, 880 KB, by Greaseweazle on USB.";
     { if (it == OI_I_PPC) return "Switch it on or off in Start-up.";

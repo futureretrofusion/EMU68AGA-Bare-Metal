@@ -315,8 +315,18 @@ TU_ATTR_ALWAYS_INLINE static inline uint16_t channel_enable(dwc2_regs_t* dwc2, d
 // select its frame only after request-queue space is available.
 TU_ATTR_ALWAYS_INLINE static inline uint16_t channel_send_in_token(dwc2_regs_t* dwc2, dwc2_channel_t* channel,
                                                                    bool next_periodic_frame) {
-  while (0 == req_queue_avail(dwc2, channel_is_periodic(channel->hcchar))) {
-    // blocking wait for request queue available
+  // FRF RC55: this runs on the one core that serves all of USB, so never wait here without end. With DMA the core itself
+  // posts the request once the queue has room; a transfer that still goes nowhere is ended by its own timeout.
+  const bool is_period = channel_is_periodic(channel->hcchar);
+  if (0 == req_queue_avail(dwc2, is_period)) {
+    extern volatile uint32_t frf_usb_fault[3];
+    const uint32_t start = tusb_time_millis_api();
+    while (0 == req_queue_avail(dwc2, is_period)) {
+      if ((uint32_t) (tusb_time_millis_api() - start) >= 2u) {
+        frf_usb_fault[2]++;
+        break;
+      }
+    }
   }
   return channel_enable(dwc2, channel, next_periodic_frame);
 }

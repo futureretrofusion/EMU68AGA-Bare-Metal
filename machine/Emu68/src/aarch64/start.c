@@ -418,6 +418,17 @@ void serial_writer();
    then runs on core 1 (frf_core1_service, arm/aga_hdmi.c). */
 #ifdef FRF_VIRTUAL_AGA
 #define PPC_CORE 2
+/* "key=value" on the command line, the whole of it: find_token() stops at the "=" and takes any value */
+static int frf_token_is(const char *s, const char *want)
+{
+    while (s && (s = find_token(s, want))) {
+        int i = 0;
+        while (want[i] && s[i] == want[i]) i++;
+        if (!want[i] && (s[i] == 0 || s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) return 1;
+        while (*s && *s != ' ' && *s != '\t') s++;
+    }
+    return 0;
+}
 /* The PowerPC has its core and its memory from power-on; globals.ppc_enable is whether AmigaOS has it now.
    The menu switches it (frf_ppc_next) with the next Amiga reset. */
 static volatile int frf_ppc_core;
@@ -958,7 +969,7 @@ void parse_cmdline(const char *cmdline)
     {
         aga_mode = 1;
         aga_chip_size = 2 << 20;
-        if (find_token(cmdline, "aga.chip=1"))
+        if (frf_token_is(cmdline, "aga.chip=1"))
             aga_chip_size = 1 << 20;
         kprintf("[BOOT] AGA-STORM virtual chipset enabled, %d KB chip RAM\n", aga_chip_size >> 10);
         /* nativnu sliku renderira Pi: drži Framethrower (unicam) u mirovanju */
@@ -988,8 +999,8 @@ void parse_cmdline(const char *cmdline)
     {
         extern volatile int frf_ppc_next;
         frf_ppc_core = 1;
-        frf_ppc_next = !find_token(cmdline, "ppc=off");
-        { extern void frf_settings_early(int off); frf_settings_early(!!find_token(cmdline, "frf.settings=off")); }
+        frf_ppc_next = !frf_token_is(cmdline, "ppc=off");
+        { extern void frf_settings_early(int off); frf_settings_early(frf_token_is(cmdline, "frf.settings=off")); }
         globals.ppc_enable = frf_ppc_next;
     }
 #else
@@ -1230,7 +1241,11 @@ void boot(void *dtree)
         dt_add_node(dt_find_node("/emu68"), e);
 
         uint32_t speed = 50;
+#ifdef FRF_VIRTUAL_AGA
+        uint32_t access = 2;                    /* as unit0=rw: the menu's settings are kept on this card */
+#else
         uint32_t access = 1;
+#endif
         uint32_t verbose = 0;
 
         /* If not injected by user, make brcm-emmc enabled on bcm2711 (Pi4, CM4, Pi400), disabled otherwise */
@@ -1255,7 +1270,11 @@ void boot(void *dtree)
         dt_add_node(dt_find_node("/emu68"), e);
 
         uint32_t speed = 50;
+#ifdef FRF_VIRTUAL_AGA
+        uint32_t access = 2;                    /* as unit0=rw: the menu's settings are kept on this card */
+#else
         uint32_t access = 1;
+#endif
         uint32_t verbose = 0;
 
         /* If not injected by user, make brcm-sdhc disabled on bcm2711 (Pi4, CM4, Pi400), enabled otherwise */
@@ -1487,9 +1506,9 @@ void boot(void *dtree)
 
         if (p)
         {
-            image_start = (void*)(intptr_t)BE32(*(uint32_t*)p->op_value);
+            image_start = (void*)(intptr_t)BE32(((uint32_t*)p->op_value)[p->op_length >= 8 ? 1 : 0]);  /* 32 or 64 bit */
             p = dt_find_property(e, "linux,initrd-end");
-            image_end = (void*)(intptr_t)BE32(*(uint32_t*)p->op_value);
+            image_end = (void*)(intptr_t)BE32(((uint32_t*)p->op_value)[p->op_length >= 8 ? 1 : 0]);  /* 32 or 64 bit */
 
             initramfs_size = (uintptr_t)image_end - (uintptr_t)image_start;
             initramfs_loc = tlsf_malloc(tlsf, (initramfs_size + 3) & ~3);

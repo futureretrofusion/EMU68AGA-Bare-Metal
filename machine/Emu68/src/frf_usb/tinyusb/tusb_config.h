@@ -24,6 +24,9 @@
  * HID configurations/reports are larger; otherwise the class won't mount
  * and the device appears invisible even after successful USB enumeration. */
 #define CFG_TUH_ENUMERATION_BUFSIZE 1024
+/* RC55: a device that never answers holds up the ones after it for this long
+ * per request (TinyUSB: 5000), while the Amiga waits 5 s in all for USB. */
+#define CFG_TUH_CONTROL_TIMEOUT_MS 2000
 #define CFG_TUH_HID 16
 #define CFG_TUH_MSC 4
 #define CFG_TUH_MIDI 4

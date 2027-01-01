@@ -600,16 +600,15 @@ endif()
 if(FRF_RELEASE_QUIET)
     target_compile_definitions(Emu68.elf PRIVATE FRF_RELEASE_QUIET=1)
 endif()
-option(FRF_PI4_BT_PROBE "Experimental Pi4 Bluetooth identification, no pairing" OFF)
-if(FRF_PI4_BT_PROBE)
-    if(NOT FRF_PI4_XHCI_HID OR NOT FRF_RELEASE_QUIET OR AGA_PI3)
-        message(FATAL_ERROR "Bluetooth probe requires quiet native Pi4 USB build")
+option(FRF_PI4_BT "Bluetooth gamepads on the Pi 4's own radio (src/frf_bt)" OFF)
+if(FRF_PI4_BT)
+    if(NOT FRF_PI4_XHCI_HID OR AGA_PI3)
+        message(FATAL_ERROR "FRF_PI4_BT needs the native Pi 4 USB build")
     endif()
     target_sources(Emu68.elf PRIVATE
-        ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_bt_hci.c
-        ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_bt_probe.c
-        ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_bt_hw.c)
-    target_compile_definitions(Emu68.elf PRIVATE FRF_PI4_BT_PROBE=1)
+        ${CMAKE_SOURCE_DIR}/src/frf_bt/frf_bt.c
+        ${CMAKE_SOURCE_DIR}/src/frf_bt/frf_btcrypto.c)
+    target_compile_definitions(Emu68.elf PRIVATE FRF_PI4_BT=1)
 endif()
 if(FRF_PI4_USB_MASS_RO AND (NOT FRF_PI4_XHCI_HID OR FRF_USB_HOST OR AGA_PI3))
     message(FATAL_ERROR "Pi4 R111 USB mass requires native Pi4 xHCI and forbids Pi3 DWC2")
@@ -623,6 +622,7 @@ if(FRF_PI4_XHCI_HID)
         ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_xhci_host.c
         ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_xhci_compat.c
         ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_xhci_hid.c
+        ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_xhci_lend.c
         ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_native_usb_input.c
         ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_native_usb_pad.c
         ${CMAKE_SOURCE_DIR}/src/frf_xhci/frf_pi4_start_keys.c

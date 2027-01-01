@@ -232,6 +232,7 @@ static int current_device_virt(of_node_t *node, uint64_t bus_addr, uintptr_t *vi
     return 0;
 }
 
+uintptr_t frf_pcie_rc_va,frf_pcie_win_va; uint64_t frf_pcie_win_size;        /* for frf_xhci_lend.c */
 struct pcie_window {
     uint64_t bus;
     uint64_t phys;
@@ -685,6 +686,7 @@ uint32_t frf_xhci_probe_run(void)
         return g_xhci.status;
     }
 
+    frf_pcie_rc_va=rc; frf_pcie_win_va=mem.virt; frf_pcie_win_size=mem.size;
     frf_r55_dma_cpu_base=dma.phys;
     frf_r55_dma_bus_base=dma.bus;
     frf_r55_dma_window_size=dma.size;

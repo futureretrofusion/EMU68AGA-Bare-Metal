@@ -6,7 +6,7 @@
 #include "support.h"
 #include "frf_usb_owner.h"
 volatile int frf_usb_now, frf_usb_next;
-int frf_lend_on __attribute__((weak));           /* frf_usb_lend.c, Pi 3 */
+int frf_lend_on __attribute__((weak));           /* frf_usb_lend.c, Pi 3; frf_xhci_lend.c, Pi 4 */
 __attribute__((weak)) const char *frf_lend_text(void) { return 0; }
 volatile int frf_lend_show __attribute__((weak));
 volatile int frf_usb_listen __attribute__((weak)), frf_listen_held __attribute__((weak));

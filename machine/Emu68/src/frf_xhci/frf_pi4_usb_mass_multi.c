@@ -46,11 +46,15 @@ static void publish_ready(void){
     for(uint32_t i=0;i<used_units;i++)if(units[i].cap)++ready_units;
     __atomic_store_n(&frf_r76_usb_mass_count,ready_units,__ATOMIC_RELEASE);
 }
+static void v_gone(uint32_t parent);
+static uint32_t v_lowest(void);
+static void v_part76(uint32_t i);
 static void kill_host(uint32_t host){
     /* A BOT transport timeout invalidates the entire physical endpoint,
      * including all its LUNs. Never reuse or retry ambiguous writes. */
     for(uint32_t i=0;i<used_units;i++)if(units[i].host==host){
         if(units[i].cap)++units[i].change;
+        v_gone(i);
         units[i].cap=0u;units[i].dead=1u;units[i].flags=0u;
     }
     publish_ready();
@@ -110,6 +114,7 @@ static void disk_cdb(uint8_t *cdb,uint8_t opcode,uint32_t lba,uint32_t n){
     cdb[3]=(uint8_t)(lba>>16);cdb[4]=(uint8_t)(lba>>8);cdb[5]=(uint8_t)lba;
     cdb[7]=(uint8_t)(n>>8);cdb[8]=(uint8_t)n;
 }
+#include "frf_pi4_virtual.h"
 static void detect_rdb(uint32_t i){
     struct R133Unit *u=&units[i];
     if(!u->cap||u->dead||u->scan_done)return;
@@ -128,20 +133,15 @@ static void detect_rdb(uint32_t i){
         }
     }
 #if defined(FRF_PI4_USB_MASS_RW)
-    /* R161: restore the historical writable USB0 FAT32/normal media path.
-     * The R142 RDB experiment accidentally made this an #else, so enabling
-     * safe RDB writes *disabled* ordinary USB FAT32 writes. Keep the legacy
-     * policy confined to physical unit0, never a secondary unscanned LUN.
-     * This decision is per-media and only after the READ10 detection scan. */
-    if(i==0u && u->scan_done && u->cap && !u->dead &&
+    /* Drives without an RDB (FAT32 and the like): each of them, once its first blocks could be read, as on the Pi 3. */
+    if(u->scan_done && u->cap && !u->dead &&
        !(u->flags&FRF_UM_UNIT_RDB)) {
         u->flags|=FRF_UM_UNIT_WRITE;
-        kprintf("[R161-MSC] USB0 FAT/normal RW enabled host%u LUN%u capacity%u\n",
-                u->host,u->lun,u->cap);
+        kprintf("[R161-MSC] unit%u FAT/normal RW enabled host%u LUN%u capacity%u\n",
+                i,u->host,u->lun,u->cap);
     }
 #if defined(FRF_PI4_RDB_WRITE_EXPERIMENTAL)
-    /* Independently enable only RDSK-verified RDB media. The option never
-     * changes USB0 FAT32 policy. Other non-RDB LUNs remain read-only. */
+    /* RDSK-verified RDB media have a switch of their own. */
     if((u->flags&FRF_UM_UNIT_RDB) && u->scan_done &&
        u->cap>16u && !u->dead) {
         u->flags|=FRF_UM_UNIT_WRITE;
@@ -150,6 +150,7 @@ static void detect_rdb(uint32_t i){
     }
 #endif
 #endif
+    v_part76(i);                /* reads into payload: last */
 }
 static void try_capacity(uint32_t i){
     if(i>=used_units)return;
@@ -199,10 +200,10 @@ static void try_capacity(uint32_t i){
 }
 static void discover_hosts(void){
     uint32_t host_count=frf_xhci_host_msc_count();
-    while(registered_hosts<host_count && used_units<UMAX){
+    while(registered_hosts<host_count && used_units<v_lowest()){
         uint32_t h=registered_hosts++;
         uint32_t max_lun=frf_xhci_host_msc_max_lun(h);
-        for(uint32_t lun=0;lun<=max_lun && used_units<UMAX;lun++){
+        for(uint32_t lun=0;lun<=max_lun && used_units<v_lowest();lun++){
             struct R133Unit *u=&units[used_units++];
             u->host=h;u->lun=lun;u->change=1u;
             kprintf("[R133-MSC] mapped unit%u slot%u LUN%u\n",
@@ -217,6 +218,7 @@ static void discover_hosts(void){
 }
 void frf_pi4_um_reset(void){
     /* Re-scan must never reuse previous-generation drive mappings. */
+    for(unsigned k=0;k<V_ALL;k++)frf_hdf_drop(k);
     zero((uint8_t*)units,sizeof(units));
     used_units=registered_hosts=ready_units=0u;
     next_global_retry=0u;retry_cursor=0u;r141_read_fail_reports=0u;
@@ -278,6 +280,7 @@ void frf_pi4_um_service(void){
     volatile struct frf_um_shared *s=__atomic_load_n(&frf_um_host,__ATOMIC_ACQUIRE);
     if(!s||s->magic!=FRF_UM_MAGIC||s->version!=FRF_UM_VERSION||
        s->bytes!=sizeof(struct frf_um_shared))return;
+    v_tell(s);
     struct frf_um_extension *e=extension(s);
     uint32_t cap=used_units?units[0].cap:0u;
     s->reserved[0]=frf_xhci_host_msc_slot_at(0u);
@@ -288,6 +291,7 @@ void frf_pi4_um_service(void){
     for(uint32_t i=0u;i<used_units;i++)
         if(units[i].cap && !units[i].dead &&
            (units[i].flags&FRF_UM_UNIT_WRITE))any_writable=1u;
+    for(unsigned k=0;k<V_ALL;k++)if(vd[k].on && (vd[k].flags&FRF_UM_UNIT_WRITE))any_writable=1u;
     s->reserved[1]=any_writable?0x50493457u:0x50493452u; /* PI4W / PI4R */
     if(s->capacity!=cap||s->present!=(cap?1u:0u)){
         s->capacity=cap;s->present=cap?1u:0u;
@@ -297,14 +301,20 @@ void frf_pi4_um_service(void){
      * otherwise a concurrent AmigaOS GetGeometry/OpenDevice may falsely
      * report a disk change while CPU1 refreshes 32-bit unit fields. */
     e->version=FRF_UM_EXT_VERSION;
-    e->count=used_units;
+    e->count=v_lowest()<UMAX?UMAX:used_units;
     for(uint32_t i=0;i<UMAX;i++){
         struct frf_um_ext_unit *out=&e->units[i];
         const struct R133Unit *u=&units[i];
+        const int v=i<used_units?-1:v_at(i);
+        if(v>=0){
+            out->present=1u; out->capacity=vd[v].cap; out->sector_size=512u; out->media_change=v_change[i];
+            out->flags=vd[v].flags; out->slot=0xffu; out->lun=0u; out->last_error=0u;
+            continue;
+        }
         out->present=(i<used_units&&u->cap)?1u:0u;
         out->capacity=i<used_units?u->cap:0u;
         out->sector_size=512u;
-        out->media_change=i<used_units?u->change:0u;
+        out->media_change=i<used_units?u->change:v_change[i];
         out->flags=i<used_units?u->flags:0u;
         out->slot=i<used_units?frf_xhci_host_msc_slot_at(u->host):0u;
         out->lun=i<used_units?u->lun:0u;
@@ -319,7 +329,11 @@ void frf_pi4_um_service(void){
     uint32_t index=e->request_unit;
     __atomic_store_n(&s->state,FRF_UM_BUSY,__ATOMIC_RELEASE);
     int32_t rc=-1;
-    if(index<used_units && n>0u && n<=FRF_UM_MAX_SECTORS){
+    const int v=index<used_units || index>=UMAX?-1:v_at(index);
+    if(v>=0 && n>0u && n<=FRF_UM_MAX_SECTORS && (op==FRF_UM_READ || op==FRF_UM_WRITE)){
+        if(op==FRF_UM_WRITE)__atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if(v_request((unsigned)v,lba,n,op==FRF_UM_WRITE,s->data))rc=(int32_t)(n*512u);
+    }else if(index<used_units && n>0u && n<=FRF_UM_MAX_SECTORS){
         struct R133Unit *u=&units[index];
         if(u->cap&&!u->dead&&lba<u->cap&&n<=u->cap-lba){
             uint8_t cdb[10];uint32_t bytes=n*512u;
@@ -357,7 +371,7 @@ void frf_pi4_um_service(void){
                     if(bot(index,cdb,10u,payload,bytes,0)){
                         rc=(int32_t)bytes; um_wrote(index);
                     }
-                    else kill_host(u->host); /* no retries of ambiguous writes */
+                    else if(u->bot_error!=6u)kill_host(u->host); /* no retries of ambiguous writes; 6: the drive said no (write-protected) */
                 }else rc=-30;
             }
         }
@@ -419,5 +433,6 @@ int frf_msc_host_poll(const uint8_t **data)
 void frf_pi4_um_release(void)
 {
     for(uint32_t k=0;um_dirty && k<UMAX;k++){ um_sync_at=um_now(); frf_pi4_um_flush(); }
+    for(unsigned k=0;k<V_ALL;k++)frf_hdf_drop(k);
     used_units=0u;
 }

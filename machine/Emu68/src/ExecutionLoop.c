@@ -544,6 +544,7 @@ static void __attribute__((noinline)) frf_main_service(struct M68KState *ctx, in
         if (op[0] == 0x4e72 && ((op[1] ^ ctx->SR) & 0xf71f) == 0) ctx->PC -= 4;
     }
 #ifdef FRF_SNAP_DEV_CAPTURE
+    frf_game_service(ctx->PC);
     unsigned op = frf_snap_take_request();
     if (op) (void)frf_snap_capture_dispatch(ctx, offsetof(struct M68KState, INTF), ctx->PC, op);
     if (op) frf_pace_update(ctx);               /* a loaded state brings its own settings */

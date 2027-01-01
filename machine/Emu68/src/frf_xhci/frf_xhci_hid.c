@@ -6,8 +6,8 @@
 #include "frf_r23_keyboard_guard.h"
 #include "frf_timebase.h"
 #include "frf_boot_profile.h"
-#ifdef FRF_PI4_BT_PROBE
-#include "frf_bt_hw.h"
+#ifdef FRF_PI4_BT
+#include "../frf_bt/frf_bt.h"
 #endif
 #if defined(FRF_BOOT_POST) && defined(FRF_VIRTUAL_AGA) && defined(FRF_PI4_XHCI_HID)
 uint64_t frf_usb_prof_ticks[U_COUNT],frf_usb_prof_totals[U_TOTAL_COUNT];
@@ -15,6 +15,7 @@ uint64_t frf_usb_prof_ticks[U_COUNT],frf_usb_prof_totals[U_TOTAL_COUNT];
 extern void aga_virtual_mouse_update(int dx, int dy, unsigned buttons);
 #include "frf_usb_owner.h"
 /* The ROM's USB stack is to have the controller: leave nothing pressed, no drive and no transfer behind. Does not return then. */
+extern void frf_core1_service(void);                    /* arm/aga_hdmi.c */
 static void frf_usb_let_go(void)
 {
     extern void aga_virtual_joy_set(int,uint16_t,int),aga_virtual_pad_buttons(int,uint32_t);
@@ -29,12 +30,20 @@ static void frf_usb_let_go(void)
     aga_virtual_mouse_update(0,0,0u);
     for(int p=0;p<2;p++){aga_virtual_joy_set(p,0u,0);aga_virtual_pad_buttons(p,0u);}
     frf_xhci_host_stop();
+    { extern void frf_xlend_begin(void); frf_xlend_begin(); }
     frf_usb_stop_done();
     for(;;){
+        extern void frf_xlend_step(void);
+        frf_xlend_step();                                      /* a game has the machine: the keys, mice and pads are ours */
+        if(__atomic_exchange_n(&frf_native_usb_arm_reset_pending,0u,__ATOMIC_ACQ_REL)){ extern void aga_reboot(int); aga_reboot(0); }
 #if defined(FRF_PI4_USB_MASS_RO)
         frf_pi4_um_service();                                  /* tells the Amiga's usbmass.device: no drives */
 #endif
-        for(unsigned i=0;i<4096u;i++)__asm__ volatile("yield");
+#ifdef FRF_PI4_BT
+        frf_bt_poll();
+#endif
+        frf_core1_service();
+        for(unsigned i=0;i<64u;i++)__asm__ volatile("yield");
     }
 }
 extern volatile uint8_t frf_usb_host_start_allowed;
@@ -190,6 +199,7 @@ extern uint32_t frf_pi4_um_capacity(void);
 extern void frf_pi4_um_retry(uint64_t now,uint64_t hz);
 #endif
 static uint8_t pad_ready[8];
+#include "frf_xinput.h"
 int frf_r153c_pad_init(unsigned i,unsigned iface,int reconnect)
 {
     if(i>=8u)return 0;
@@ -201,6 +211,14 @@ int frf_r153c_pad_init(unsigned i,unsigned iface,int reconnect)
     frf_native_usb_pad_set_identity_for(i,vid,pid);
     frf_r91_last_pad_vidpid=((vid&0xffffu)<<16)|(pid&0xffffu);
     frf_r91_pad_desc_expected=report_len;
+    if(report_len==FRF_XINPUT_DESC) {
+        static const uint8_t led[3]={1u,3u,6u};                 /* light 1 on: it blinks until told */
+        pad_ready[i]=1u; ++frf_r91_pad_ready; frf_r91_pad_status=0x36u;
+        (void)frf_native_usb_pad_enable_x360_for(i);
+        (void)frf_xhci_host_native_interrupt_out(i,led,sizeof led);
+        kprintf("[PAD] slot%u Xbox 360 pad %04x:%04x\n",i,vid,pid);
+        return 1;
+    }
     /* Pi3 USPi reads precisely wReportDescriptorLength from the
      * selected interface's HID descriptor, NOT a fixed 512B. */
     uint32_t wanted=report_len;
@@ -379,7 +397,17 @@ void frf_pi4_xhci_hid_main(void)
         frf_sdlog_xhci_stage=0x80000080u;
         frf_post_usb_devices(0u,0u,0u,0u);
         kprintf("[R114-USB] no supported native HID endpoint; POST failed stage, park CPU1\n");
-        for (;;) { frf_usb_let_go(); __asm__ volatile("wfe"); }
+        for (;;) {                                              /* no USB input: drives, sound and Bluetooth go on */
+            frf_usb_let_go();
+#if defined(FRF_PI4_USB_MASS_RO)
+            frf_pi4_um_service();
+#endif
+#ifdef FRF_PI4_BT
+            frf_bt_poll();
+#endif
+            frf_core1_service();
+            __asm__ volatile("yield");
+        }
     }
     frf_sdlog_xhci_stage=60u;
     frf_boot_stage(10);
@@ -395,14 +423,12 @@ void frf_pi4_xhci_hid_main(void)
     if(log_hz<1000000u || log_hz>1000000000u)log_hz=54000000u;
     __asm__ volatile("mrs %0, cntpct_el0":"=r"(log_now));
     log_next=log_now+log_hz*5u;
-#ifdef FRF_PI4_BT_PROBE
-    frf_bt_hw_begin();
-#endif
     for(;;) {
         frf_usb_let_go();
-#ifdef FRF_PI4_BT_PROBE
-        frf_bt_hw_poll();
+#ifdef FRF_PI4_BT
+        frf_bt_poll();
 #endif
+        frf_core1_service();                                    /* the HDMI sound, while core 2 has the PowerPC */
 #if defined(FRF_PI4_USB_MASS_RO)
         frf_pi4_um_service();
         frf_pi4_um_retry(log_now,log_hz);

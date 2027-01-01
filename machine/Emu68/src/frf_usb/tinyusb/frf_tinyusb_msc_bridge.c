@@ -284,17 +284,23 @@ static void unit_result(struct unit *u,int r)
         break; }
     case U_WP: if(r==1 && op.got>=4u)u->wp=buf[2]>>7; u->step=U_RDB; break;
     case U_RDB: {
-        uint32_t at[4]={0,0,0,0},len[4]={0,0,0,0};
+        uint32_t at[4]={0,0,0,0},len[4]={0,0,0,0}; uint8_t fat[4]={0,0,0,0}; unsigned fats=0;
         if(r==1)for(unsigned b=0;b<16u;b++)if(b32(buf+512u*b)==0x5244534bu)u->rdb=1;
-        if(r==1 && !u->rdb && buf[510]==0x55u && buf[511]==0xaau)for(unsigned k=0;k<4u;k++){
+        /* Partitions that get a unit of their own: Amiga ones (type 76), and FAT ones that AmigaOS would not find. fat95 takes the
+         * first FAT partition of a drive, and none at all when it sees an Amiga partition table in front (seen with fat95 3.18). */
+        if(r==1 && buf[510]==0x55u && buf[511]==0xaau)for(unsigned k=0;k<4u;k++){
             const uint8_t *e=buf+446u+16u*k;
-            if(e[4]!=0x76u)continue;
+            fat[k]=e[4]==0x0bu||e[4]==0x0cu||e[4]==0x06u||e[4]==0x0eu;
+            if(fat[k]?!(u->rdb || fats++):e[4]!=0x76u||u->rdb)continue;
             at[k]=(uint32_t)e[8]|(uint32_t)e[9]<<8|(uint32_t)e[10]<<16|(uint32_t)e[11]<<24; len[k]=(uint32_t)e[12]|(uint32_t)e[13]<<8|(uint32_t)e[14]<<16|(uint32_t)e[15]<<24;
             if(!at[k] || at[k]>=u->ncap || len[k]>u->ncap-at[k])len[k]=0;
         }
         u->step=U_WATCH; u->next=t+1000u; media(u,u->ncap);
         for(unsigned k=0;k<4u;k++)if(len[k])for(unsigned h=FRF_FILES_HDFS;h<PART76;h++)if(!hd[h].on){
-            if(frf_hdf_begin(h,(unsigned)(u-un)) && frf_hdf_add(h,at[k],len[k]))(void)frf_hdf_end(h,1,0,0);
+            if(frf_hdf_begin(h,(unsigned)(u-un)) && frf_hdf_add(h,at[k],len[k]) && frf_hdf_end(h,1,0,0) && fat[k]){
+                struct unit *p=&un[hd[h].unit]; p->rdb=0; p->fat=1; umod=1;
+                kprintf("[USB-DISK] unit %u: FAT partition %u of unit %u\n",(unsigned)(p-un),k+1u,(unsigned)(u-un));
+            }
             break;
         }
         break; }

@@ -460,6 +460,8 @@ bool hidh_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t
   hidh_epbuf_t* epbuf = get_hid_epbuf(idx);
 
   if (dir == TUSB_DIR_IN) {
+    extern void frf_hid_in_result(uint8_t addr, uint8_t idx, int ok); // frf_tinyusb_host.c
+    frf_hid_in_result(daddr, idx, result == XFER_RESULT_SUCCESS);
     TU_LOG_DRV("  [idx=%u] Get Report callback\r\n", idx);
     TU_LOG3_MEM(epbuf->epin, xferred_bytes, 2);
     if (result == XFER_RESULT_SUCCESS && xferred_bytes &&
@@ -563,6 +565,7 @@ enum {
 };
 
 static void config_driver_mount_complete(uint8_t daddr, uint8_t idx, uint8_t const* desc_report, uint16_t desc_len);
+extern void frf_usb_fault_note(uint8_t daddr, unsigned what); // usbh.c
 static void process_set_config(tuh_xfer_t* xfer);
 
 bool hidh_set_config(uint8_t daddr, uint8_t itf_num) {
@@ -584,10 +587,8 @@ bool hidh_set_config(uint8_t daddr, uint8_t itf_num) {
 static void process_set_config(tuh_xfer_t* xfer) {
   // Stall is a valid response for SET_IDLE, sometime SET_PROTOCOL as well
   // therefore we could ignore its result
-  if (!(xfer->setup->bRequest == HID_REQ_CONTROL_SET_IDLE ||
-        xfer->setup->bRequest == HID_REQ_CONTROL_SET_PROTOCOL)) {
-    TU_ASSERT(xfer->result == XFER_RESULT_SUCCESS,);
-  }
+  // FRF RC55: nor may a failed report descriptor end here. Only one device is set up at a time, so returning without
+  // finishing left every device still waiting for its turn (keyboard, mouse) without one. See CONFIG_COMPLETE.
 
   uintptr_t const state = xfer->user_data;
   uint8_t const itf_num = (uint8_t) tu_le16toh(xfer->setup->wIndex);
@@ -623,7 +624,7 @@ static void process_set_config(tuh_xfer_t* xfer) {
       }
       // Get Report Descriptor if possible
       // using usbh enumeration buffer since the report descriptor can be very long
-      if (p_hid->report_desc_len > CFG_TUH_ENUMERATION_BUFSIZE) {
+      if (p_hid->report_desc_len == 0 || p_hid->report_desc_len > CFG_TUH_ENUMERATION_BUFSIZE) {
         TU_LOG_DRV("HID Skip Report Descriptor since it is too large %u bytes\r\n", p_hid->report_desc_len);
         config_driver_mount_complete(daddr, idx, NULL, 0);
       } else {
@@ -635,7 +636,15 @@ static void process_set_config(tuh_xfer_t* xfer) {
 
     case CONFIG_COMPLETE: {
       const uint8_t *desc_report = usbh_get_enum_buf();
-      const uint16_t desc_len    = tu_le16toh(xfer->setup->wLength);
+      // FRF RC55: what really arrived; the rest of the shared buffer still holds an earlier device's data
+      const uint16_t desc_len = (uint16_t) tu_min32(xfer->actual_len, tu_le16toh(xfer->setup->wLength));
+
+      if (xfer->result != XFER_RESULT_SUCCESS || desc_len == 0) {
+        // no usable report descriptor: this interface goes on without one, and the next device gets its turn
+        frf_usb_fault_note(daddr, 0);
+        config_driver_mount_complete(daddr, idx, NULL, 0);
+        break;
+      }
 
       config_driver_mount_complete(daddr, idx, desc_report, desc_len);
       break;

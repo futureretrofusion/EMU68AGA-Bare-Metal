@@ -255,6 +255,7 @@ void frf_tinyusb_mouse_identity_stats(uint32_t *id,uint32_t *eligible)
 #define FRF_HID_WATCH_SLOTS 16u
 static struct {
     uint8_t addr,idx;
+    uint8_t errors;                         /* in a row */
     uint32_t due_ms;
 } frf_hid_watch[FRF_HID_WATCH_SLOTS];
 static volatile uint32_t frf_hid_retry_attempts,frf_hid_retry_ok,frf_hid_retry_failed;
@@ -266,6 +267,7 @@ static void frf_hid_watch_mount(uint8_t addr,uint8_t idx) {
         if(frf_hid_watch[i].addr)continue;
         frf_hid_watch[i].addr=addr;
         frf_hid_watch[i].idx=idx;
+        frf_hid_watch[i].errors=0u;
         frf_hid_watch[i].due_ms=tusb_time_millis_api()+30u;
         return;
     }
@@ -274,6 +276,19 @@ static void frf_hid_watch_unmount(uint8_t addr,uint8_t idx) {
     for(unsigned i=0;i<FRF_HID_WATCH_SLOTS;i++){
         if(frf_hid_watch[i].addr==addr && frf_hid_watch[i].idx==idx)
             frf_hid_watch[i].addr=0u;
+    }
+}
+/* RC55: an interface that keeps failing is asked less and less often, down to
+ * twice a second, so that it does not take the hub's time from the others. It
+ * is never given up, and its first good report puts it back to normal. */
+void frf_hid_in_result(uint8_t addr,uint8_t idx,int ok) {
+    for(unsigned i=0;i<FRF_HID_WATCH_SLOTS;i++) {
+        if(!addr || frf_hid_watch[i].addr!=addr || frf_hid_watch[i].idx!=idx)continue;
+        if(ok){ frf_hid_watch[i].errors=0u; return; }
+        const uint32_t wait=frf_hid_watch[i].errors<5u?25u<<frf_hid_watch[i].errors:500u;
+        if(frf_hid_watch[i].errors<5u)++frf_hid_watch[i].errors;
+        frf_hid_watch[i].due_ms=tusb_time_millis_api()+wait;
+        return;
     }
 }
 static void frf_hid_watch_retry(void) {
@@ -1096,6 +1111,7 @@ void frf_tinyusb_host_main(void)
 
         frf_hid_watch_retry(); /* R38: recover ALL idle HID IN endpoints */
         { extern void frf_hub_watch(uint32_t),frf_hcd_channel_watch(uint32_t); frf_hub_watch(ua_now); frf_hcd_channel_watch(ua_now); }
+        { extern void frf_enum_watch(uint32_t); frf_enum_watch(ua_now); }
         frf_kbd_led_service();  /* RC7: sync Caps LED without blocking HID IN */
         /* USPi USBGamePadDeviceGetReport fallback, only when the exact
            receiver has not produced interrupt-IN packets recently. */

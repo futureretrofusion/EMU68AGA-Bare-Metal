@@ -23,19 +23,30 @@ struct set_block {
 _Static_assert(sizeof(struct set_block) == 512, "one block of the card");
 static const volatile struct set_block set_file __attribute__((section(".data.frfset"), aligned(512), used)) =
     { .id = "FRF-EMU68AGA-SETTINGS-1 " FRF_MENU_VERSION };
+/* ---- and the picture of single WHDLoad games: eight more blocks of the same kind, 22 games in each. A game is known by
+ * its slave's header (frf_snap_find.h). ---- */
+#define GAME_BLOCKS 8
+#define GAME_EACH   22
+#define PIC_N       12
+struct game_pic { uint32_t ident; int8_t v[PIC_N]; uint32_t stamp; };       /* ident 0: free */
+struct game_block { char id[64]; uint32_t len, sum; struct game_pic g[GAME_EACH]; };
+_Static_assert(sizeof(struct game_block) == 512, "one block of the card");
+#define GB(n) { .id = "FRF-EMU68AGA-GAMES-1 " #n " " FRF_MENU_VERSION }
+static const volatile struct game_block game_file[GAME_BLOCKS] __attribute__((section(".data.frfset"), aligned(512), used)) =
+    { GB(0), GB(1), GB(2), GB(3), GB(4), GB(5), GB(6), GB(7) };
+static struct game_block game_tab[GAME_BLOCKS] __attribute__((aligned(512)));
 extern uint8_t __bootstrap_start[];
 extern volatile struct frf_um_shared *frf_um_host;
 
 static struct set_data set_now;                  /* what was read at power-on */
 static int set_have;
-static volatile uint32_t set_asked;              /* 0: not saved since power-on */
 static volatile int set_empty;                   /* the last one was "forget them" */
 static uint64_t set_when;
 
-static uint32_t set_sum(const struct set_data *d)
+static uint32_t set_sum(const void *d, unsigned n)
 {
     const uint8_t *p = (const uint8_t *)d; uint32_t s = 2166136261u;
-    for (unsigned i = 0; i < sizeof *d; i++) s = (s ^ p[i]) * 16777619u;
+    for (unsigned i = 0; i < n; i++) s = (s ^ p[i]) * 16777619u;
     return s;
 }
 static int set_in(int v, int lo, int hi, int other) { return v >= lo && v <= hi ? v : other; }
@@ -44,9 +55,15 @@ void frf_settings_early(int off)
 {
     extern volatile int frf_usb_next;
     const volatile uint8_t *from = (const volatile uint8_t *)&set_file.d; uint8_t *to = (uint8_t *)&set_now;
+    for (int k = 0; k < GAME_BLOCKS; k++) {
+        const volatile uint8_t *g = (const volatile uint8_t *)&game_file[k];
+        for (unsigned i = 0; i < 512; i++) ((uint8_t *)&game_tab[k])[i] = g[i];
+        if (off || game_tab[k].len != sizeof game_tab[k].g || set_sum(game_tab[k].g, sizeof game_tab[k].g) != game_tab[k].sum)
+            for (unsigned i = 64; i < 512; i++) ((uint8_t *)&game_tab[k])[i] = 0;
+    }
     if (off || set_file.len != sizeof set_now) return;
     for (unsigned i = 0; i < sizeof set_now; i++) to[i] = from[i];
-    if (set_now.layout != SET_LAYOUT || set_sum(&set_now) != set_file.sum) return;
+    if (set_now.layout != SET_LAYOUT || set_sum(&set_now, sizeof set_now) != set_file.sum) return;
     set_now.kick[27] = set_now.first[31] = 0;
     set_have = 1;
     frf_machine_next.chipset = set_in(set_now.chipset, 0, 2, 0);
@@ -63,6 +80,30 @@ const uint8_t *frf_settings_bt(void) { return set_have ? set_now.bt : 0; }
 /* when the picture is up; and once more after a start-up script has set its own with agaboot, unless the menu was used */
 static volatile int set_phase, set_touched;      /* 0 nothing yet, 1 in, 2 somebody changed it, 3 in again */
 static uint64_t set_seen;
+/* the picture as a list, in the order of struct set_data; the volume last */
+static const uint8_t pic_item[PIC_N] = { OI_SCAN, OI_SHAPE, OI_MASK, OI_LOOK, OI_SIZE, OI_SCALE, OI_BRIGHT, OI_GAMMA, OI_FLICKER,
+                                         OI_SOFT_H, OI_SOFT_V, OI_HDMI_VOLUME };
+static void pic_get(int8_t *v) { for (int i = 0; i < PIC_N; i++) v[i] = (int8_t)osd_value(pic_item[i]); }
+static int pic_is(const int8_t *v) { for (int i = 0; i < PIC_N; i++) if (v[i] != (int8_t)osd_value(pic_item[i])) return 0; return 1; }
+static void pic_put(const int8_t *v)
+{
+    aga_video_scan_select(0);
+    aga_video_scan_value(set_in(v[0], 0, 100, 0));
+    aga_video_set_scan_shape(set_in(v[1], 0, 5, 0));
+    aga_video_set_mask(set_in(v[2], 0, 4, 0));
+    aga_video_set_look(set_in(v[3], 0, 2, 1));
+    aga_video_set_zoom(set_in(v[4], 0, 4, 0));
+    aga_video_set_scale(set_in(v[5], 0, 7, 0));
+    aga_brightness(set_in(v[6], 0, 4, 0));
+    aga_gamma(set_in(v[7], 0, 2, 0));
+    aga_flickerfix(v[8] == 1);
+    aga_video_set_soft(0, set_in(v[9], 0, 100, 0));
+    aga_video_set_soft(1, set_in(v[10], 0, 100, 0));
+    aga_hdmi_volume(set_in(v[11], -1, 4, 0));
+}
+static volatile uint32_t game_now;               /* the game that runs, 0: none */
+static volatile int pic_own;                     /* the picture on screen is this game's own */
+static int8_t pic_before[PIC_N];                 /* what was there when it started */
 static int set_differs(void)
 {
     const struct set_data *d = &set_now;
@@ -74,7 +115,7 @@ static void set_picture(void)
 {
     const struct set_data *d = &set_now;
     uint64_t f, now;
-    if (set_phase == 3 || !set_have) return;
+    if (set_phase == 3 || !set_have || pic_own) return;
     now = mbox_now();
     __asm__ volatile("mrs %0, CNTFRQ_EL0" : "=r"(f));
     if (set_phase == 1) {
@@ -85,19 +126,9 @@ static void set_picture(void)
     if (set_phase == 2 && now - set_seen < 2 * f) return;
     set_phase = set_phase ? 3 : 1;
     set_seen = now;
-    aga_video_scan_select(0);
-    aga_video_scan_value(set_in(d->scan, 0, 100, 0));
-    aga_video_set_scan_shape(set_in(d->shape, 0, 5, 0));
-    aga_video_set_mask(set_in(d->mask, 0, 4, 0));
-    aga_video_set_look(set_in(d->look, 0, 2, 1));
-    aga_video_set_zoom(set_in(d->size, 0, 4, 0));
-    aga_video_set_scale(set_in(d->scale, 0, 7, 0));
-    aga_video_set_soft(0, set_in(d->soft_h, 0, 100, 0));
-    aga_video_set_soft(1, set_in(d->soft_v, 0, 100, 0));
-    aga_brightness(set_in(d->bright, 0, 4, 0));
-    aga_gamma(set_in(d->gamma, 0, 2, 0));
-    aga_flickerfix(d->flicker == 1);
-    aga_hdmi_volume(set_in(d->volume, -1, 4, 0));
+    const int8_t v[PIC_N] = { d->scan, d->shape, d->mask, d->look, d->size, d->scale, d->bright, d->gamma, d->flicker,
+                              d->soft_h, d->soft_v, d->volume };
+    pic_put(v);
     rgb_lock = d->rgblock == 1;
     hud_on = d->hud == 1;
     osd_mode = set_in(d->openwith, 1, 3, 2);
@@ -109,17 +140,68 @@ static struct frf_um_save *set_board(void)
     volatile struct frf_um_shared *s = __atomic_load_n(&frf_um_host, __ATOMIC_ACQUIRE);
     return s ? (struct frf_um_save *)((uintptr_t)s + FRF_UM_SAVE_OFFSET) : 0;
 }
+/* Blocks on their way to the card, one at a time: 0 the settings, 1.. the games'. While a game runs they wait: the task that
+ * writes them is AmigaOS's. Core 3 passes them on (set_pump). */
+static struct set_block set_out;
+static uint32_t set_dirty, set_lock, set_turn;
+static int set_cur = -1;                         /* core 3: the one the task has */
+static volatile uint32_t set_result, game_result; /* of the settings, of a game's picture; 0 not yet */
+static void set_hold(void) { while (__atomic_exchange_n(&set_lock, 1u, __ATOMIC_ACQUIRE)) __asm__ volatile("yield"); }
+static void set_free(void) { __atomic_store_n(&set_lock, 0u, __ATOMIC_RELEASE); }
+static const char *set_why(uint32_t r)
+{
+    switch (r) {
+    case FRF_SAVE_LOCKED:  return hvs_gen == 4 ? "Not saved: config.txt needs sdhc,unit0=rw" : "Not saved: config.txt needs emmc,unit0=rw";
+    case FRF_SAVE_NO_FILE: return "Not saved: this kernel is not on the card.";
+    case FRF_SAVE_NO_CARD: return "Not saved: no way to the SD card.";
+    }
+    return "Not saved: the SD card gave an error.";
+}
+static void set_pump(void)
+{
+    struct frf_um_save *w;
+    const uint8_t *from; const volatile uint8_t *to;
+    int k;
+    if (set_cur < 0 && !__atomic_load_n(&set_dirty, __ATOMIC_ACQUIRE)) return;
+    w = set_board();
+    if (set_cur >= 0) {
+        if (!w || w->magic != FRF_UM_SAVE_MAGIC || w->ask != set_turn) __atomic_fetch_or(&set_dirty, 1u << set_cur, __ATOMIC_ACQ_REL);
+        else if (w->done != w->ask) return;
+        else if (!(__atomic_load_n(&set_dirty, __ATOMIC_ACQUIRE) & 1u << set_cur)) {
+            if (set_cur) game_result = w->result; else set_result = w->result;
+            kprintf("[SETTINGS] block %d: %s\n", set_cur, w->result == FRF_SAVE_OK ? "on the card" : set_why(w->result));
+        }
+        set_cur = -1;
+    }
+    if (!w || !(k = (int)__atomic_load_n(&set_dirty, __ATOMIC_ACQUIRE))) return;
+    k = __builtin_ctz((unsigned)k);
+    from = k ? (const uint8_t *)&game_tab[k - 1] : (const uint8_t *)&set_out;
+    to = k ? (const volatile uint8_t *)&game_file[k - 1] : (const volatile uint8_t *)&set_file;
+    if (__atomic_exchange_n(&set_lock, 1u, __ATOMIC_ACQUIRE)) return;       /* being filled in: next time */
+    __atomic_fetch_and(&set_dirty, ~(1u << k), __ATOMIC_ACQ_REL);
+    w->magic = 0;
+    __asm__ volatile("dmb ish" ::: "memory");
+    for (int i = 0; i < 512; i++) w->block[i] = from[i];
+    set_free();
+    w->offset = (uint32_t)((uintptr_t)to - (uintptr_t)__bootstrap_start);
+    w->done = set_turn; w->result = 0;
+    if (!++set_turn) set_turn = 1;
+    w->ask = set_turn;
+    __asm__ volatile("dmb ish" ::: "memory");
+    w->magic = FRF_UM_SAVE_MAGIC;
+    __asm__ volatile("dsb ish" ::: "memory");
+    set_cur = k;
+}
 static void set_save(int empty)
 {
-    static struct set_block b;
-    static uint32_t turn;
-    struct frf_um_save *w = set_board();
+    struct set_block *const p = &set_out;
+#define b (*p)
     struct set_data *d = &b.d;
     const char *s;
     int i;
     set_shown = 1; set_empty = empty;
     set_when = mbox_now();
-    if (set_asked && w && w->magic == FRF_UM_SAVE_MAGIC && w->done != w->ask && w->ask == set_asked) return;   /* still at it */
+    set_hold();
     for (i = 0; i < (int)sizeof b; i++) ((uint8_t *)&b)[i] = 0;
     for (i = 0; i < 64; i++) b.id[i] = set_file.id[i];
     if (!empty) {
@@ -129,28 +211,104 @@ static void set_save(int empty)
         for (s = frf_boot_first(), i = 0; i < 31 && s[i]; i++) d->first[i] = s[i];
         d->chipset = (int8_t)frf_machine_next.chipset; d->video = (int8_t)frf_machine_next.video; d->chip = (int8_t)frf_machine_next.chip;
         d->neptune = (int8_t)!!frf_usb_next; d->ppc = (int8_t)!!frf_ppc_next;
-        d->scan = (int8_t)osd_value(OI_SCAN); d->shape = (int8_t)osd_value(OI_SHAPE); d->mask = (int8_t)osd_value(OI_MASK);
-        d->look = (int8_t)osd_value(OI_LOOK); d->size = (int8_t)osd_value(OI_SIZE); d->scale = (int8_t)osd_value(OI_SCALE);
-        d->bright = (int8_t)osd_value(OI_BRIGHT); d->gamma = (int8_t)osd_value(OI_GAMMA); d->flicker = (int8_t)osd_value(OI_FLICKER);
-        d->soft_h = (int8_t)osd_value(OI_SOFT_H); d->soft_v = (int8_t)osd_value(OI_SOFT_V);
+        int8_t v[PIC_N];                         /* a game's own picture is not everybody's */
+        if (pic_own) for (i = 0; i < PIC_N; i++) v[i] = pic_before[i]; else pic_get(v);
+        d->scan = v[0]; d->shape = v[1]; d->mask = v[2]; d->look = v[3]; d->size = v[4]; d->scale = v[5];
+        d->bright = v[6]; d->gamma = v[7]; d->flicker = v[8]; d->soft_h = v[9]; d->soft_v = v[10]; d->volume = v[11];
         d->rgblock = (int8_t)rgb_lock; d->hud = (int8_t)hud_on;
-        d->volume = (int8_t)osd_value(OI_HDMI_VOLUME); d->openwith = (int8_t)osd_mode; d->interp = (int8_t)frf_cpu_interpreter;
+        d->openwith = (int8_t)osd_mode; d->interp = (int8_t)frf_cpu_interpreter;
         d->gw_unit = (int8_t)gw_unit;
         frf_bt_keep(d->bt, sizeof d->bt);
-        b.len = sizeof *d; b.sum = set_sum(d);
+        b.len = sizeof *d; b.sum = set_sum(d, sizeof *d);
     }
-    if (!w) { set_asked = 0; return; }
-    w->magic = 0;
-    __asm__ volatile("dmb ish" ::: "memory");
-    for (i = 0; i < 512; i++) w->block[i] = ((const uint8_t *)&b)[i];
-    w->offset = (uint32_t)((uintptr_t)&set_file - (uintptr_t)__bootstrap_start);
-    w->done = turn; w->result = 0;
-    if (!++turn) turn = 1;
-    w->ask = turn;
-    __asm__ volatile("dmb ish" ::: "memory");
-    w->magic = FRF_UM_SAVE_MAGIC;
-    __asm__ volatile("dsb ish" ::: "memory");
-    set_asked = turn;
+#undef b
+    set_result = 0;
+    set_free();
+    __atomic_fetch_or(&set_dirty, 1u, __ATOMIC_ACQ_REL);
+}
+/* ---- the game's own picture ---- */
+extern void frf_game_look(void);                 /* aga_glue.c */
+extern uint32_t frf_game_reply(void);
+extern int frf_game_os(void);
+static struct game_pic *game_find(uint32_t ident)
+{
+    if (ident) for (int k = 0; k < GAME_BLOCKS; k++) for (int i = 0; i < GAME_EACH; i++) if (game_tab[k].g[i].ident == ident) return &game_tab[k].g[i];
+    return 0;
+}
+static void game_over(void)
+{
+    if (pic_own) pic_put(pic_before);
+    pic_own = 0; game_now = 0; osd_dirty = 1;
+}
+/* core 3: has a WHDLoad game started or ended? */
+static void game_watch(void)
+{
+    static uint64_t next, back;
+    static int tries, asked;
+    uint64_t now = mbox_now(), f;
+    if (now < next) return;
+    __asm__ volatile("mrs %0, CNTFRQ_EL0" : "=r"(f));
+    next = now + f / 4;
+    int os = frf_game_os();
+    if (asked) {
+        uint32_t r = frf_game_reply();
+        if (!r) { if (++asked > 40) asked = 0; return; }
+        asked = 0;
+        if (r > 2u && r != game_now) {
+            game_over();                         /* one game straight after another */
+            pic_get(pic_before);
+            game_now = r; back = 0;
+            const struct game_pic *g = game_find(r);
+            if (g) { pic_put(g->v); pic_own = 1; }
+        }
+        next = now + (tries < 4 ? 1u : 3u) * f;
+        return;
+    }
+    if (os == 1) {                               /* a game goes back to AmigaOS to load from disk, too: only when it lasts */
+        tries = 0;
+        if (!game_now) return;
+        if (!back) back = now;
+        else if (now - back > 3 * f) { back = 0; game_over(); }
+        return;
+    }
+    back = 0;
+    if (game_now || tries >= (os < 0 ? 60 : 8)) return;
+    tries++; asked = 1;
+    frf_game_look();
+}
+static void game_save(void)
+{
+    struct game_pic *g = game_find(game_now), *t;
+    uint32_t last = 0;
+    int k, i;
+    if (!game_now) return;
+    set_hold();
+    if (g && pic_is(g->v)) { g->ident = 0; k = (int)((struct game_block *)((uintptr_t)g & ~511ull) - game_tab); pic_own = 0; }
+    else {
+        for (k = 0; k < GAME_BLOCKS; k++) for (i = 0; i < GAME_EACH; i++) if (game_tab[k].g[i].stamp > last) last = game_tab[k].g[i].stamp;
+        for (k = 0; !g && k < GAME_BLOCKS; k++) for (i = 0; !g && i < GAME_EACH; i++) if (!game_tab[k].g[i].ident) g = &game_tab[k].g[i];
+        if (!g) for (g = &game_tab[0].g[0], k = 0; k < GAME_BLOCKS; k++) for (i = 0; i < GAME_EACH; i++) { t = &game_tab[k].g[i]; if (t->stamp < g->stamp) g = t; }
+        g->ident = game_now; g->stamp = last + 1; pic_get(g->v);
+        k = (int)((struct game_block *)((uintptr_t)g & ~511ull) - game_tab);
+        pic_own = 1;
+    }
+    game_tab[k].len = sizeof game_tab[k].g; game_tab[k].sum = set_sum(game_tab[k].g, sizeof game_tab[k].g);
+    set_free();
+    game_result = 0;
+    __atomic_fetch_or(&set_dirty, 2u << k, __ATOMIC_ACQ_REL);
+    osd_dirty = 1;
+}
+static const char *game_text(void)
+{
+    const struct game_pic *g = game_find(game_now);
+    return !game_now ? "No game running" : !g ? "Not saved" : pic_is(g->v) ? "Saved" : "Changed";
+}
+static const char *game_note(void)
+{
+    const struct game_pic *g = game_find(game_now);
+    if (game_result > FRF_SAVE_OK) return set_why(game_result);
+    return !game_now ? "Start a WHDLoad game, then open this menu in it." : !g ? "Enter: this game always starts with this picture."
+         : !pic_is(g->v) ? "Enter: keep the changes for this game." : game_result || !(set_dirty >> 1 || set_cur > 0) ? "Kept for this game. Enter: forget it." : "On the card when the game ends. Enter: forget it.";
 }
 /* ---- the alerts AmigaOS has shown: three at a time, five lines each ---- */
 static const char *alert_name(uint32_t n)
@@ -203,16 +361,11 @@ static const char *set_note(void)
     struct frf_um_save *w = set_board();
     uint64_t f;
     if (!set_shown) return 0;
-    if (!w || w->magic != FRF_UM_SAVE_MAGIC || w->ask != set_asked) return "Not saved. Try again when AmigaOS is running.";
-    if (w->done != w->ask) {
+    if (!w) return "Not saved yet: waits for AmigaOS.";
+    if (!set_result) {
         __asm__ volatile("mrs %0, CNTFRQ_EL0" : "=r"(f));
         return mbox_now() - set_when < 4 * f ? "Saving to the SD card..." : "Waits for AmigaOS: saved when the game ends.";
     }
-    switch (w->result) {
-    case FRF_SAVE_OK:      return set_empty ? "Standard settings from the next power-on." : "Saved. Kept when the power is off.";
-    case FRF_SAVE_LOCKED:  return "Not saved: config.txt needs sdhc,unit0=rw";
-    case FRF_SAVE_NO_FILE: return "Not saved: this kernel is not on the card.";
-    case FRF_SAVE_NO_CARD: return "Not saved: no way to the SD card.";
-    }
-    return "Not saved: the SD card gave an error.";
+    if (set_result != FRF_SAVE_OK) return set_why(set_result);
+    return set_empty ? "Standard settings from the next power-on." : "Saved. Kept when the power is off.";
 }

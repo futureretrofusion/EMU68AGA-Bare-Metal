@@ -140,8 +140,9 @@ static inline int fs_game_at(fs_read_fn rd,const struct fs_scan *s,unsigned at,u
             fs_own(g,s->b[i]);
     return 1;
 }
-static inline int fs_find(fs_read_fn rd,const struct fs_region *r,unsigned nr,struct fs_scan *s,
-                          uint32_t chip_bytes,uint32_t pc,struct fs_game *g)
+/* cap: bigger blocks are not searched for a slave (they are slow to go through) */
+static inline int fs_find_in(fs_read_fn rd,const struct fs_region *r,unsigned nr,struct fs_scan *s,
+                          uint32_t chip_bytes,uint32_t pc,struct fs_game *g,uint32_t cap)
 {
     if(!nr)return FS_NO_LIST;
     int e=fs_blocks(rd,r,nr,s);
@@ -149,6 +150,7 @@ static inline int fs_find(fs_read_fn rd,const struct fs_region *r,unsigned nr,st
     unsigned found=0,here=0;
     for(unsigned i=0;i<s->n;i++){
         uint32_t end=s->b[i].addr+s->b[i].bytes;
+        if(s->b[i].bytes>cap)continue;
         for(uint32_t a=s->b[i].addr+8;a+0x40<=end;a+=4){
             uint32_t v,w;
             struct fs_game t;
@@ -165,4 +167,7 @@ static inline int fs_find(fs_read_fn rd,const struct fs_region *r,unsigned nr,st
     if(found>1&&here!=1)return FS_AMBIGUOUS;
     return FS_OK;
 }
+static inline int fs_find(fs_read_fn rd,const struct fs_region *r,unsigned nr,struct fs_scan *s,
+                          uint32_t chip_bytes,uint32_t pc,struct fs_game *g)
+{ return fs_find_in(rd,r,nr,s,chip_bytes,pc,g,~0u); }
 #endif

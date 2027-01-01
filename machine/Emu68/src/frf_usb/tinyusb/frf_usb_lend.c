@@ -174,6 +174,9 @@ static void heard(const struct buf *u,const uint8_t *b)
         if(r<=0)return;
         memcpy(o,b,8);
     }
+    { extern void frf_raw_key(int); static uint8_t had[8]; int down=0,f12=0;
+      for(unsigned i=2;i<8u;i++){ unsigned k=2; while(k<8u && had[k]!=o[i])k++; if(o[i]>=4u && k==8u){ down=1; f12|=o[i]==0x45u; } }
+      memcpy(had,o,8); if(down)frf_raw_key(f12); }
     frf_listen_held=0; for(unsigned i=2;i<8u;i++)frf_listen_held|=o[i]>=4u;
     frf_listen_ms=tusb_time_millis_api(); frf_listen_keys++;
     frf_native_usb_keyboard_boot_report(o);

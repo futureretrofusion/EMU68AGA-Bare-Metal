@@ -31,3 +31,31 @@ void frf_post_usb_devices(unsigned kb,unsigned ms,unsigned gp,unsigned msc) {
     frf_boot_post_devices();
 #endif
 }
+
+/* The ports of Bluetooth pads (frf_bt/frf_bt.c). A USB gamepad has port 2 here; without one the first Bluetooth pad takes it. */
+#ifdef FRF_PI4_BT
+extern void aga_virtual_joy_set(int port, uint16_t joydat, int fire), aga_virtual_pad_buttons(int port, uint32_t buttons);
+extern void frf_bt_republish(void);
+static uint16_t order[2];
+int frf_pad_order_port(uint16_t key)
+{
+    const int usb = __atomic_load_n(&frf_r76_usb_gamepad_count, __ATOMIC_ACQUIRE) != 0u;
+    if (!key) return -1;
+    if (order[0] == key) return usb ? 0 : 1;
+    return order[1] == key && !usb ? 0 : -1;
+}
+int frf_pad_order_claim(uint16_t key)
+{
+    if (order[0] != key && order[1] != key) { if (!order[0]) order[0] = key; else if (!order[1]) order[1] = key; }
+    return frf_pad_order_port(key);
+}
+void frf_pad_order_release(uint16_t key)
+{
+    if (!key || (order[0] != key && order[1] != key)) return;
+    const int usb = __atomic_load_n(&frf_r76_usb_gamepad_count, __ATOMIC_ACQUIRE) != 0u;
+    if (order[0] == key) order[0] = order[1];
+    order[1] = 0;
+    for (int port = 0; port < (usb ? 1 : 2); port++) { aga_virtual_joy_set(port, 0, 0); aga_virtual_pad_buttons(port, 0); }
+    frf_bt_republish();
+}
+#endif

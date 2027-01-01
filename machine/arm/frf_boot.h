@@ -45,12 +45,17 @@ void frf_boot_set_first(const char *s)
     boot_first[i] = 0;
 }
 int frf_boot_holding(void) { return boot_hold; }
+/* The ROM is on its way from a reset to its strap: it has yet to look at the mouse buttons for Early Startup */
+static volatile uint64_t rom_from;
+void frf_boot_rom_starts(void) { __atomic_store_n(&rom_from, cntvct(), __ATOMIC_RELEASE); }
+int frf_boot_rom_starting(void) { uint64_t t = __atomic_load_n(&rom_from, __ATOMIC_ACQUIRE); return t && cntvct() - t < 8u * cntfrq(); }
 
 /* core 0, inside the 68k's write */
 void frf_boot_strap(void)
 {
     extern int frf_native_boot_menu_wanted(void), frf_vcia_guest_soft_reset_pending(void);
     int n = frf_boot_list_read(boot_at, boot_drive), k = 0;
+    rom_from = 0;
     for (int i = 0; i < n; i++) {                /* the floppy has a line of its own in the menu */
         const char *s = boot_drive[i].name;
         if (!(s[0] == 'D' && s[1] == 'F' && s[2] >= '0' && s[2] <= '3' && !s[3])) boot_drive[k++] = boot_drive[i];

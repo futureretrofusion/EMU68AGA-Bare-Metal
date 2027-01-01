@@ -3,6 +3,8 @@
  * Defensive bounds throughout; software tests exercise multiple layouts.
  */
 #include <stdint.h>
+#include "frf_xinput.h"
+#include "tinyusb/frf_xpad_360_wireless.h"
 #include "frf_native_usb_input.h"
 enum { HID_PAGE_DESKTOP=1, HID_PAGE_BUTTON=9, HID_USAGE_JOYSTICK=4,
        HID_USAGE_GAMEPAD=5, HID_USAGE_X=0x30, HID_USAGE_Y=0x31,
@@ -16,7 +18,7 @@ struct Pad {
    * contiguous offset/count silently loses B/X/Y on these pads. */
   struct Field button[32]; /* indexed by HID Usage 1..32, not encounter */
   unsigned button_count;
-  unsigned shanwan,switch_pro;
+  unsigned shanwan,switch_pro,x360;
   struct Field x,y,extra_x,extra_y,hat;
 };
 static struct Pad pads[8];
@@ -63,6 +65,13 @@ int frf_native_usb_pad_enable_switchpro_for(unsigned index)
   /* The 057e:2009 Pro Controller has several report IDs and a
      proprietary HID layout. Standard descriptor parsing deliberately
      rejects it; a per-VID:PID decoder is needed. */
+  return 1;
+}
+int frf_native_usb_pad_enable_x360_for(unsigned index)
+{
+  if(index>=8u)return 0;
+  pads[index]=(struct Pad){0};
+  pads[index].valid=pads[index].x360=1u;
   return 1;
 }
 int frf_native_usb_pad_enable_shanwan_for(unsigned index)
@@ -234,6 +243,13 @@ int frf_native_usb_pad_report_for(unsigned index,const uint8_t *b,unsigned len)
 {
   if(index>=8u || !pads[index].valid || !b || !len || len>64u) return 0;
   const struct Pad *pad=&pads[index];
+  if(pad->x360) {                                /* A fire 1, B fire 2, X fire 3; left stick and D-pad, as on the Pi 3 */
+    frf_xpad_360_buttons p;
+    if(!frf_xpad_360_unpack(0,b,(uint16_t)len,&p))return 0;
+    frf_native_usb_pad_update_axes(p.x/256,-(p.y/256),((p.dpad&8u)?127:0)-((p.dpad&4u)?127:0),((p.dpad&2u)?127:0)-((p.dpad&1u)?127:0),
+        ((p.face&0x10u)?1u:0u)|((p.face&0x20u)?2u:0u)|((p.face&0x40u)?4u:0u),-1);
+    return 1;
+  }
   if(pad->switch_pro) {
     /* Nintendo USB 057e:2009, reports 0x30 and 0x21 share the same
        first 13 bytes: [0] report, [1] timer, [2] battery,

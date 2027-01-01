@@ -2328,6 +2328,7 @@ static uint64_t snap_retry_at;
 static struct fs_region snap_region[FS_HDRS];           /* CPU0 only */
 static unsigned snap_nregion;
 static struct fs_game snap_game;
+static uint32_t game_os;                                /* AmigaOS's ExecBase, 0: not known yet */
 static struct fs_block snap_blocks[FS_BLOCKS];
 static uint32_t snap_page=UINT32_MAX;
 static int snap_map(uint32_t a,uint32_t n)
@@ -2445,7 +2446,48 @@ void frf_snap_reset_session(void)
     __atomic_store_n(&frf_snap_requested,0,__ATOMIC_RELEASE);
     __atomic_store_n(&snap_retry,0,__ATOMIC_RELEASE);
     __atomic_store_n(&snap_status,SNAP_ST_IDLE,__ATOMIC_RELEASE);
+    __atomic_store_n(&game_os,0,__ATOMIC_RELEASE);
     snap_op=0;
+}
+/* ---- which WHDLoad game is running? for the picture kept per game (frf_settings.h) ----
+ * While AmigaOS runs, address 4 holds its ExecBase; WHDLoad puts something else there. Core 3 looks at that one long and
+ * only when it has changed asks CPU0 to look for the slave. */
+static unsigned game_ask;
+static uint32_t game_reply;                             /* 0 none yet, 1 no game, 2 lists in motion, else the slave's ident */
+void frf_game_look(void)
+{
+    __atomic_store_n(&game_reply,0,__ATOMIC_RELEASE);
+    __atomic_store_n(&game_ask,1,__ATOMIC_RELEASE);
+    emu68_raise_snap();
+}
+uint32_t frf_game_reply(void){return __atomic_load_n(&game_reply,__ATOMIC_ACQUIRE);}
+uint32_t frf_exec_base(void){return chip_va?*(volatile uint32_t *)(chip_va+4):0u;}
+/* 1: AmigaOS is there, 0: something else, -1: it is not known what AmigaOS looks like */
+int frf_game_os(void)
+{
+    uint32_t os=__atomic_load_n(&game_os,__ATOMIC_ACQUIRE);
+    return !chip_va||!os?-1:*(volatile uint32_t *)(chip_va+4)==os;
+}
+void frf_game_service(uint32_t pc)
+{
+    static struct fs_game g;                            /* not snap_game: a save state may be half way */
+    static struct fs_block b[FS_BLOCKS];
+    if(!__atomic_exchange_n(&game_ask,0,__ATOMIC_ACQ_REL))return;
+    uint32_t v=2,eb,chk;
+    if(chip_va&&chip_size){
+        struct fs_scan s={b,0};
+        snap_page=UINT32_MAX;
+        int e=fs_find_in(snap_rd,snap_region,snap_nregion,&s,chip_size,pc,&g,1u<<20);
+        if(e==FS_OK)v=g.ident>2u?g.ident:3u;
+        else if(e==FS_NO_GAME){
+            v=1;
+            if(snap_rd(4,&eb)&&eb>=0x100u&&eb<0xfffffe00u&&!(eb&1u)&&snap_rd(eb+38,&chk)&&chk==~eb)
+                __atomic_store_n(&game_os,eb,__ATOMIC_RELEASE);
+        }
+        snap_page=UINT32_MAX;
+        if(v>2u)kprintf("[GAME] slave %08x, ident %08x\n",g.slave,v);
+    }
+    __atomic_store_n(&game_reply,v,__ATOMIC_RELEASE);
 }
 int frf_snap_cpu_owned(uint32_t a){return a<snap_game.base||fs_owns(&snap_game,a);}
 static int snap_media_busy(void)
@@ -4161,6 +4203,9 @@ void aga_machine_reset(void)
 {
 #ifdef FRF_SNAP_DEV_CAPTURE
     frf_snap_reset_session();
+    frf_boot_rom_starts();
+    { extern void frf_vblank_reset(void); frf_vblank_reset(); }     /* VideoCore.card 2.x: its interrupt */
+    { extern void frf_xlend_reset(void) __attribute__((weak)); if (frf_xlend_reset) frf_xlend_reset(); }   /* Pi 4: the ROM's USB driver starts anew */
 #endif
     if (!aga_enabled || !aga) return;
     lock();

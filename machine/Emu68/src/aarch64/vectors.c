@@ -34,6 +34,25 @@ static uint32_t frf_ms(void)                     /* as tusb_time_millis_api() */
     uint64_t t, f; __asm__ volatile("mrs %0, CNTVCT_EL0; mrs %1, CNTFRQ_EL0" : "=r"(t), "=r"(f));
     return (uint32_t)(t / (f / 1000u));
 }
+/* The key itself, read on CPU1 out of the driver's memory: when a key went down last, and whether that was F12 (HID 45).
+ * What AmigaOS calls it depends on the driver: F12 is Help for the ROM's bootkeyboard.usbclass, and 6F or right Amiga
+ * for hid.usbclass, whose Help may well be F11. */
+volatile uint32_t frf_raw_ms,frf_raw_f12_ms;
+extern volatile int frf_off;
+void frf_raw_key(int f12)
+{
+    const uint32_t ms = frf_ms() | 1u;
+    if (f12) frf_raw_f12_ms = ms;
+    frf_raw_ms = ms;
+}
+static int frf_is_f12(unsigned x, unsigned qual)
+{
+    const uint32_t r = frf_raw_ms, f = frf_raw_f12_ms, now = frf_ms() | 1u;
+    static uint8_t other;                        /* here Help is another key */
+    if (f && f == r && now - f < 400u) { if (x == 0x5fu) other = 0; return x == 0x5fu || x == 0x6fu || x == 0x67u; }
+    if (r && now - r < 400u) { if (x == 0x5fu) other = 1; return 0; }
+    return x == 0x6fu || (x == 0x5fu && !other && !(qual & 0x3bu));      /* not heard: a guess */
+}
 /* amiga/usbkeys: the keys and the mouse of the ROM's USB stack, before AmigaOS gets to see them */
 static void frf_usbkeys(uint32_t v)
 {
@@ -51,7 +70,9 @@ static void frf_usbkeys(uint32_t v)
         /* A key let go while AmigaOS stood still went unheard by its driver, which repeats it from then on: such a key does
          * not get through until it is let go or another one comes. */
         static unsigned held = 0xffu, ghost = 0xffu; static uint32_t backs, back_ms;
-        const int again = x == held;
+        const int again = x == held; static int was_f12;
+        const int f12 = !(x & 0x80u) && (again ? was_f12 : frf_is_f12(x, qual));      /* one that repeats stays what it was */
+        if (!(x & 0x80u)) was_f12 = f12;
         if (frf_lend_count[1] != backs) { backs = frf_lend_count[1]; ghost = held; back_ms = frf_ms(); }
         if (x & 0x80u) { if ((x & 0x7fu) == held) held = 0xffu; }
         else if (x < 0x60u || x > 0x67u) held = x;
@@ -61,13 +82,17 @@ static void frf_usbkeys(uint32_t v)
          * Amiga must not get. Releases it always gets. */
         if (frf_usb_listen && frf_listen_keys && (frf_listen_held || frf_ms() - frf_listen_ms < 400u)) {
             extern int aga_osd_was_open(void), aga_disk_slot_available(int);
-            frf_kick_taken(!(x & 0x80u) && (x < 0x60u || x > 0x67u) &&
-                (aga_osd_was_open() || x == 0x6f || (x == 0x5f && !(qual & 0x3bu)) || (x == 0x58 && (qual & 8u)) ||
+            frf_kick_taken(!(x & 0x80u) && (x < 0x60u || x > 0x67u || f12) &&
+                (aga_osd_was_open() || f12 || (x == 0x58 && (qual & 8u)) ||
                  (x >= 0x50u && x <= 0x53u && (qual & 9u) == 9u && aga_disk_slot_available((int)(x - 0x50u)))));
             break;
         }
-        /* F12: 6F from hid.usbclass, but Help from the ROM's bootkeyboard.usbclass - with Shift it stays Help. Ctrl F9 */
-        if (x == 0x6f || (x == 0x5f && !(qual & 0x3bu)) || (x == 0x58 && (qual & 8u))) {
+        /* F12, Ctrl F9: the menu; Shift F12: pause */
+        if (f12 && (qual & 3u) && !(qual & 0x38u)) {
+            if (!again && !frf_off) frf_pause(!frf_paused);
+            frf_kick_taken(1);
+        }
+        else if (f12 || (x == 0x58 && (qual & 8u))) {
             /* nor does one that was on its way when it all stopped */
             if (!again && !(backs && frf_ms() - back_ms < 2000u)) aga_osd_shortcut();
             frf_kick_taken(1);
@@ -855,7 +880,6 @@ static void frf_vcia_tod_step_locked(struct frf_vcia *c, int is_a, uint64_t n)
 }
 
 /* the USB keys and what the menu does with them; all there is while paused */
-extern volatile int frf_off;
 void frf_vcia_input_service(void)
 {
     /* Drain at most 16 USB raw codes per pump on the guest CPU.
