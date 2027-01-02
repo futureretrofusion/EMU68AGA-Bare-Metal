@@ -43,7 +43,9 @@ int frf_machine_apply(void)
 void frf_machine_boot(void)
 {
     extern uint32_t overlay;
-    if (!frf_machine_apply()) return;
+    const int other = frf_machine_pending(), memory = frf_machine_apply();
+    if (other && aga) { lock(); aga_reset(aga); unlock(); }      /* it takes PAL or NTSC from there: until RC65 only the first reset did that */
+    if (!memory) return;
     if (!overlay) {
         mmu_map(0x00f80000u, 0, 0x00080000u, MMU_ACCESS | MMU_ISHARE | MMU_ALLOW_EL0 | MMU_READ_ONLY | MMU_ATTR_CACHED, 0);
         overlay = 1;

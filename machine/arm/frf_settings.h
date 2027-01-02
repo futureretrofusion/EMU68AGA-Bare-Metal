@@ -13,12 +13,17 @@ struct set_data {
     int8_t scan, shape, mask, look, size, scale, bright, gamma, flicker, soft_h, soft_v, rgblock, hud;
     int8_t volume, openwith, interp, gw_unit;
     uint8_t bt[192];
+    int8_t gpio_joy;                             /* in what was padding: older settings stay good */
 };
+_Static_assert(sizeof(struct set_data) == 284, "the size in the files that are out there");
+struct set_more { uint32_t id, sum, ro[8]; };     /* hard disk files that are write-protected, by their names' sums; in what was `rest` */
+#define SET_MORE 0x46525231u
 struct set_block {
     char id[64];                                 /* what the file is recognised by */
     uint32_t len, sum;                           /* len 0: nothing saved */
     struct set_data d;
-    uint8_t rest[512 - 64 - 8 - sizeof(struct set_data)];
+    struct set_more m;
+    uint8_t rest[512 - 64 - 8 - sizeof(struct set_data) - sizeof(struct set_more)];
 };
 _Static_assert(sizeof(struct set_block) == 512, "one block of the card");
 static const volatile struct set_block set_file __attribute__((section(".data.frfset"), aligned(512), used)) =
@@ -49,6 +54,25 @@ static uint32_t set_sum(const void *d, unsigned n)
     for (unsigned i = 0; i < n; i++) s = (s ^ p[i]) * 16777619u;
     return s;
 }
+static uint32_t hdf_ro[8];
+int frf_hdf_kept_ro(const char *name)
+{
+    const uint32_t s = set_sum(name, (unsigned)osd_len(name));
+    for (int i = 0; i < 8; i++) if (hdf_ro[i] == s) return 1;
+    return 0;
+}
+/* as the menu has them now: a file that is not there keeps what was saved */
+static void hdf_ro_now(void)
+{
+    for (int k = 0; k < FRF_FILES_HDFS; k++) {
+        const struct frf_hdf *h = &frf_files.hdf[k];
+        if (!h->on) continue;
+        const uint32_t s = set_sum(h->name, (unsigned)osd_len(h->name)); int at = -1, room = -1;
+        for (int i = 7; i >= 0; i--) { if (hdf_ro[i] == s) at = i; if (!hdf_ro[i]) room = i; }
+        if (h->ro && at < 0) hdf_ro[room < 0 ? k : room] = s;
+        if (!h->ro && at >= 0) hdf_ro[at] = 0;
+    }
+}
 static int set_in(int v, int lo, int hi, int other) { return v >= lo && v <= hi ? v : other; }
 /* start.c, when cmdline.txt has been read and before anything is built from these */
 void frf_settings_early(int off)
@@ -65,12 +89,16 @@ void frf_settings_early(int off)
     for (unsigned i = 0; i < sizeof set_now; i++) to[i] = from[i];
     if (set_now.layout != SET_LAYOUT || set_sum(&set_now, sizeof set_now) != set_file.sum) return;
     set_now.kick[27] = set_now.first[31] = 0;
+    { const volatile struct set_more *m = &set_file.m; uint32_t r[8];
+      for (int i = 0; i < 8; i++) r[i] = m->ro[i];
+      if (m->id == SET_MORE && m->sum == set_sum(r, sizeof r)) for (int i = 0; i < 8; i++) hdf_ro[i] = r[i]; }
     set_have = 1;
     frf_machine_next.chipset = set_in(set_now.chipset, 0, 2, 0);
     frf_machine_next.video = set_in(set_now.video, 0, 2, 0);
     frf_machine_next.chip = set_in(set_now.chip, 0, 2, 2);
     frf_usb_next = set_now.neptune == 1;
     frf_ppc_next = set_now.ppc != 0;
+    frf_gpio_joy_set(set_now.gpio_joy == 1);
     frf_cpu_interpreter = (uint8_t)set_in(set_now.interp, 0, 2, 0);
     frf_cpu_speed_ips = set_now.ips;
     frf_boot_set_first(set_now.first);
@@ -104,31 +132,39 @@ static void pic_put(const int8_t *v)
 static volatile uint32_t game_now;               /* the game that runs, 0: none */
 static volatile int pic_own;                     /* the picture on screen is this game's own */
 static int8_t pic_before[PIC_N];                 /* what was there when it started */
-static int set_differs(void)
-{
-    const struct set_data *d = &set_now;
-    return d->scan != osd_value(OI_SCAN) || d->shape != osd_value(OI_SHAPE) || d->mask != osd_value(OI_MASK) || d->look != osd_value(OI_LOOK) ||
-           d->size != osd_value(OI_SIZE) || d->scale != osd_value(OI_SCALE) || d->bright != osd_value(OI_BRIGHT) || d->gamma != osd_value(OI_GAMMA) ||
-           d->flicker != osd_value(OI_FLICKER) || d->volume != osd_value(OI_HDMI_VOLUME);
-}
+/* What the menu has set, or the card keeps, goes before what a start-up script sets with agaboot: after power-on, and after
+ * every reset too. Nobody has used the menu and nothing is saved: the script has its way. */
+static int8_t set_want[PIC_N];
+static volatile int set_again;
+static int set_used;
+void frf_picture_keep(void) { __atomic_store_n(&set_again, 1, __ATOMIC_RELEASE); }       /* core 0: the Amiga is being reset */
 static void set_picture(void)
 {
     const struct set_data *d = &set_now;
     uint64_t f, now;
-    if (set_phase == 3 || !set_have || pic_own) return;
+    if (set_touched) set_used = 1;
+    if (__atomic_exchange_n(&set_again, 0, __ATOMIC_ACQ_REL) && set_phase && (set_have || set_used)) {
+        if (pic_own) for (int i = 0; i < PIC_N; i++) set_want[i] = pic_before[i];       /* a game's own is not everybody's */
+        else if (set_phase != 2) pic_get(set_want);
+        set_phase = 1; set_touched = 0; set_seen = mbox_now();
+    }
+    if (set_phase == 3 || (!set_have && !set_used) || pic_own) return;
     now = mbox_now();
     __asm__ volatile("mrs %0, CNTFRQ_EL0" : "=r"(f));
     if (set_phase == 1) {
         if (set_touched || now - set_seen > 180 * f) { set_phase = 3; return; }
-        if (set_differs()) { set_phase = 2; set_seen = now; }
+        if (!pic_is(set_want)) { set_phase = 2; set_seen = now; }
         return;
     }
     if (set_phase == 2 && now - set_seen < 2 * f) return;
-    set_phase = set_phase ? 3 : 1;
+    if (set_phase) { set_phase = 3; if (!set_touched) pic_put(set_want); return; }
+    if (!set_have) { set_phase = 3; return; }
+    set_phase = 1;
     set_seen = now;
     const int8_t v[PIC_N] = { d->scan, d->shape, d->mask, d->look, d->size, d->scale, d->bright, d->gamma, d->flicker,
                               d->soft_h, d->soft_v, d->volume };
     pic_put(v);
+    pic_get(set_want);
     rgb_lock = d->rgblock == 1;
     hud_on = d->hud == 1;
     osd_mode = set_in(d->openwith, 1, 3, 2);
@@ -218,8 +254,12 @@ static void set_save(int empty)
         d->rgblock = (int8_t)rgb_lock; d->hud = (int8_t)hud_on;
         d->openwith = (int8_t)osd_mode; d->interp = (int8_t)frf_cpu_interpreter;
         d->gw_unit = (int8_t)gw_unit;
+        d->gpio_joy = (int8_t)frf_gpio_joy_on();
         frf_bt_keep(d->bt, sizeof d->bt);
         b.len = sizeof *d; b.sum = set_sum(d, sizeof *d);
+        hdf_ro_now();
+        for (i = 0; i < 8; i++) b.m.ro[i] = hdf_ro[i];
+        b.m.id = SET_MORE; b.m.sum = set_sum(b.m.ro, sizeof b.m.ro);
     }
 #undef b
     set_result = 0;
@@ -325,6 +365,130 @@ static const char *alert_name(uint32_t n)
     return "";
 }
 static char *alert_hex(char *p, uint32_t v) { for (int i = 28; i >= 0; i -= 4) *p++ = "0123456789ABCDEF"[v >> i & 15]; *p = 0; return p; }
+/* ---- a newer version: asked here, done by AmigaOS, which has the network (amiga/usbmass/update.c) ---- */
+#ifdef FRF_PI4_XHCI_HID
+#define UP_REPO "futureretrofusion/EMU68AGA-Pi4-Bare-Metal"
+#define UP_MARK "-Pi4-RC"
+#define UP_BOARD "pi4"
+#else
+#define UP_REPO "futureretrofusion/EMU68AGA-Bare-Metal"
+#define UP_MARK "-Pi3-RC"
+#define UP_BOARD "pi3"
+#endif
+static struct frf_um_update *update_board(void)
+{
+    volatile struct frf_um_shared *s = __atomic_load_n(&frf_um_host, __ATOMIC_ACQUIRE);
+    return s ? (struct frf_um_update *)((uintptr_t)s + FRF_UM_UPDATE_OFFSET) : 0;
+}
+static uint32_t update_turn;
+static int update_busy(const struct frf_um_update *w) { return w->magic == FRF_UM_UPDATE_MAGIC && w->ask == update_turn && w->done != w->ask; }
+static void update_ask(uint32_t what)
+{
+    struct frf_um_update *w = update_board();
+    const char *v = FRF_MENU_VERSION;
+    uint32_t rc = 0;
+    if (!w || update_busy(w)) return;
+    for (const char *p = v; *p; p++) if (p[0] == 'R' && p[1] == 'C') for (p += 2; *p >= '0' && *p <= '9'; p++) rc = rc * 10 + (uint32_t)(*p - '0');
+    w->magic = 0;
+    __asm__ volatile("dmb ish" ::: "memory");
+    osd_cat(w->repo, UP_REPO); osd_cat(w->mark, UP_MARK); osd_cat(w->board, UP_BOARD);
+    for (unsigned i = 0; i < sizeof w->running; i++) { w->running[i] = i + 1 < sizeof w->running ? *v : 0; if (*v) v++; }
+    w->rc = rc; w->what = what; w->error = w->detail = w->percent = 0; w->state = FRF_UP_NONE;
+    w->done = update_turn;
+    if (!++update_turn) update_turn = 1;
+    w->ask = update_turn;
+    __asm__ volatile("dmb ish" ::: "memory");
+    w->magic = FRF_UM_UPDATE_MAGIC;
+    __asm__ volatile("dsb ish" ::: "memory");
+}
+static uint32_t update_state(void)
+{
+    const struct frf_um_update *w = update_board();
+    return w && w->magic == FRF_UM_UPDATE_MAGIC && w->ask == update_turn ? w->state : FRF_UP_NONE;
+}
+static void update_open(void)                   /* what was installed already is only told again */
+{
+    if (update_state() != FRF_UP_READY) update_ask(1);
+}
+static int update_go(void)
+{
+    const struct frf_um_update *w = update_board();
+    if (!w || update_busy(w)) return 0;
+    switch (update_state()) {
+    case FRF_UP_READY: return 1;
+    case FRF_UP_NEWER: update_ask(2); return 0;
+    default: update_ask(1); return 0;
+    }
+}
+static const char *update_button(void)
+{
+    const struct frf_um_update *w = update_board();
+    if (!w || update_busy(w)) return 0;
+    switch (update_state()) {
+    case FRF_UP_READY: return "Restart the Pi";
+    case FRF_UP_NEWER: return "Download and install";
+    default: return "Look again";
+    }
+}
+static const char *update_row(void)
+{
+    switch (update_state()) {
+    case FRF_UP_LOADING: case FRF_UP_WRITING: return "Being installed...";
+    case FRF_UP_READY: return "Ready: restart";
+    case FRF_UP_NEWER: return "There is one";
+    default: return "Look on GitHub";
+    }
+}
+static void update_text(int row, char *buf, int max)
+{
+    static const char *const why[][2] = {
+        [FRF_UPE_NONE] = { "", "" },
+        [FRF_UPE_START] = { "AmigaOS is not ready for it.", "Start the Workbench and its network, then look again." },
+        [FRF_UPE_NET] = { "No network connection.", "Connect the Amiga to the internet first, then look again." },
+        [FRF_UPE_SSL] = { "AmiSSL 5 is missing, or too old.", "It makes the secure connection to GitHub: install it from aminet.net." },
+        [FRF_UPE_CLOCK] = { "The Amiga's date is wrong.", "Secure connections need it: set it in Prefs/Time, then look again." },
+        [FRF_UPE_HOST] = { "GitHub was not found.", "The network runs, but not its name server (DNS)." },
+        [FRF_UPE_CERT] = { "GitHub's certificate could not be checked.", "AmiSSL's certificates may be old. Nothing was fetched." },
+        [FRF_UPE_HTTP] = { "GitHub did not send it.", "Try again later." },
+        [FRF_UPE_ANSWER] = { "GitHub's answer could not be read.", "Try again later." },
+        [FRF_UPE_MEMORY] = { "Not enough free memory.", "Close some programs, then look again." },
+        [FRF_UPE_SUM] = { "What arrived was damaged.", "It was thrown away; nothing was changed. Try again." },
+        [FRF_UPE_CARD] = { "The card's start partition could not be opened.", "Nothing was changed." },
+        [FRF_UPE_CONFIG] = { "config.txt is set up in a way this does not know.", "Nothing was changed. Please update it on a PC." },
+        [FRF_UPE_KERNEL] = { "config.txt names another kernel than the running one.", "Nothing was changed. Please update it on a PC." },
+        [FRF_UPE_ROOM] = { "The card's start partition is full.", "Nothing was changed. Delete an old kernel there, then try again." },
+        [FRF_UPE_WRITE] = { "The card could not be written.", "The old version is still the one that starts." } };
+    const struct frf_um_update *w = update_board();
+    uint32_t st = update_state(), e; char *p = buf;
+    (void)max; *p = 0;
+    if (!w) { if (!row) osd_cat(p, "Not ready yet."); return; }
+    if (row == 1) { p = osd_cat(p, "Running now: "); osd_cat(p, FRF_MENU_VERSION); return; }
+    switch (st) {
+    case FRF_UP_NONE:
+        osd_cat(p, row == 0 ? "Asking AmigaOS..." : row == 3 ? "It needs the Workbench running, and its network." : row == 4 ? "It does not answer while a game has the machine." : ""); return;
+    case FRF_UP_LOOKING: if (!row) osd_cat(p, "Looking on GitHub..."); return;
+    case FRF_UP_LATEST: if (!row) osd_cat(p, "You have the newest version."); return;
+    case FRF_UP_NEWER:
+        if (!row) { p = osd_cat(p, "There is a newer version: "); for (int i = 0; i < 39 && w->tag[i]; i++) *p++ = w->tag[i]; *p = 0; }
+        else if (row - 2 < FRF_UP_LINES) { const char *q = (const char *)w->news[row - 2]; for (int i = 0; i < FRF_UP_WIDTH && q[i]; i++) *p++ = q[i]; *p = 0; }
+        return;
+    case FRF_UP_LOADING: case FRF_UP_WRITING:
+        if (!row) { p = osd_cat(p, st == FRF_UP_LOADING ? "Downloading... " : "Writing it to the card... "); p = osd_num(p, (int)w->percent); osd_cat(p, " %"); }
+        else if (row == 3) osd_cat(p, "Do not switch off. The old version stays on the card.");
+        return;
+    case FRF_UP_READY:
+        if (!row) osd_cat(p, "Installed. It starts when the Pi does the next time.");
+        else if (row == 3) { p = osd_cat(p, "On the card as "); for (int i = 0; i < 39 && w->file[i]; i++) *p++ = w->file[i]; *p = 0; }
+        else if (row == 4) osd_cat(p, "The old version is still there, named in config.txt above the new one.");
+        else if (row == 5) osd_cat(p, "Save your work before you restart.");
+        return;
+    default:
+        e = w->error < sizeof why / sizeof *why ? w->error : FRF_UPE_ANSWER;
+        if (!row) osd_cat(p, why[e][0]);
+        else if (row == 3) osd_cat(p, why[e][1]);
+        else if (row == 5 && w->detail) { p = osd_cat(p, "("); p = osd_num(p, (int)w->detail); osd_cat(p, ")"); }
+    }
+}
 static void alerts_text(int row, char *buf, int max)
 {
     volatile struct frf_um_shared *s = __atomic_load_n(&frf_um_host, __ATOMIC_ACQUIRE);

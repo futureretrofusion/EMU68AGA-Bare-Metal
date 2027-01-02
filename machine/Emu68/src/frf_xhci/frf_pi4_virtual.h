@@ -48,6 +48,10 @@ static uint32_t v_find(unsigned k,uint32_t b,uint32_t *n)
 }
 uint32_t frf_hdf_lba(unsigned k,uint32_t b){ return v_find(k,b,0); }
 void frf_hdf_boot(unsigned k,int boot){ if(k<V_ALL && vd[k].on)vd[k].flags=(vd[k].flags&~FRF_UM_UNIT_BOOT)|(boot?FRF_UM_UNIT_BOOT:0u); }
+void frf_hdf_write(unsigned k,int on)
+{
+    if(k<V_ALL && vd[k].on)vd[k].flags=(vd[k].flags&~FRF_UM_UNIT_WRITE)|(on && vd[k].parent<used_units?units[vd[k].parent].flags&FRF_UM_UNIT_WRITE:0u);
+}
 int frf_hdf_end(unsigned k,int rdb,uint32_t type,int boot)
 {
     const uint32_t cyl=vd[k].n/32u; uint32_t i=UMAX;

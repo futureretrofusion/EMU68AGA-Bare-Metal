@@ -448,6 +448,7 @@ attach:
         if (!f->hdf[w.slot].name[0] || !same(f->hdf[w.slot].name, f->f[w.j].name)) f->hdf[w.slot].boot = (uint8_t)same(f->f[w.j].name, "boot");
         if (!frf_hdf_end((unsigned)w.slot, w.rdb, w.type, f->hdf[w.slot].boot)) { w.fail = FE_FULL; goto bad_file; }
         memcpy(f->hdf[w.slot].name, f->f[w.j].name, FRF_FILES_NAME);
+        f->hdf[w.slot].ro = (uint8_t)frf_hdf_kept_ro(f->hdf[w.slot].name); f->hdf[w.slot].todo = 0; frf_hdf_write((unsigned)w.slot, !f->hdf[w.slot].ro);
         f->hdf[w.slot].unit = w.v->unit; f->hdf[w.slot].cluster = f->f[w.j].cluster; f->hdf[w.slot].on = 1;
         if (w.autom) goto auto_next;
         goto out;
@@ -483,9 +484,30 @@ out:
     __atomic_store_n(&f->busy, (uint8_t)0, __ATOMIC_RELEASE);
 }
 
+/* What the menu wants of a hard disk file waits until nothing has been read or written for three seconds: a file system has
+ * written by then what it had. */
+static void hdf_todo(void)
+{
+    extern int frf_msc_quiet(void);
+    static uint64_t since, hz; uint64_t now; int any = 0;
+    for (int k = 0; k < FRF_FILES_HDFS; k++) any |= frf_files.hdf[k].todo;
+    __asm__ volatile("mrs %0, CNTVCT_EL0" : "=r"(now));
+    if (!hz) __asm__ volatile("mrs %0, CNTFRQ_EL0" : "=r"(hz));
+    if (!any || !since || !frf_msc_quiet() || __atomic_load_n(&frf_files.busy, __ATOMIC_ACQUIRE)) { since = now; return; }
+    if (now - since < 3u * hz) return;
+    for (unsigned k = 0; k < FRF_FILES_HDFS; k++) {
+        struct frf_hdf *h = &frf_files.hdf[k];
+        const uint8_t what = __atomic_exchange_n(&h->todo, 0, __ATOMIC_ACQ_REL);
+        if (!what || !h->on) continue;
+        if (what == 1) frf_hdf_write(k, !h->ro);
+        else { h->on = 0; h->name[0] = 0; h->boot = 0; frf_hdf_drop(k); }
+    }
+}
+
 /* once per round of the USB core's loop */
 void frf_files_service(void)
 {
+    hdf_todo();
     static uint32_t media; static int again;
     if (media != frf_msc_media()) {
         media = frf_msc_media(); frf_files.media++;

@@ -4,7 +4,7 @@
 #include "../Emu68/src/frf_usb/tinyusb/frf_files.h"
 #include <string.h>
 
-#define FL_ROWS 13
+#define FL_ROWS 16
 #define FL_Y    (LY + 13)                       /* the list; above it where it is, below it two buttons */
 #define FL_W    (MW - 2 * LX - 20)
 #define FL_H    (FL_ROWS * LROW + 4)

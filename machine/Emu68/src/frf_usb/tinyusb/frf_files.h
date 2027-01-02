@@ -13,7 +13,7 @@ enum { FK_VOLUME, FK_DIR, FK_ADF, FK_HDF };
 enum { FE_NONE, FE_NO_DRIVE, FE_NO_FS, FE_READ, FE_DAMAGED, FE_DEEP, FE_PIECES, FE_NO_AMIGA, FE_FULL };
 enum { FQ_NONE, FQ_SCAN, FQ_ENTER, FQ_UP, FQ_LOAD, FQ_ATTACH, FQ_AUTO };       /* FQ_ATTACH: a hard disk file as a drive, or no longer */
 struct frf_file { char name[FRF_FILES_NAME]; uint32_t cluster, size, blocks; uint8_t kind, contig; };
-struct frf_hdf { char name[FRF_FILES_NAME]; volatile uint8_t on, boot; uint8_t unit; uint32_t cluster; };
+struct frf_hdf { char name[FRF_FILES_NAME]; volatile uint8_t on, boot, ro, todo; uint8_t unit; uint32_t cluster; };   /* ro: not to be written to; todo: 1 that has changed, 2 eject */
 struct frf_files {
     volatile uint8_t busy, asked, error, loaded;    /* loaded: the image of the last FQ_LOAD is complete */
     volatile uint32_t media;                        /* goes up when a drive comes or goes */
@@ -42,5 +42,7 @@ uint32_t frf_hdf_lba(unsigned k, uint32_t block);
 int  frf_hdf_end(unsigned k, int rdb, uint32_t type, int boot);
 void frf_hdf_drop(unsigned k);
 void frf_hdf_boot(unsigned k, int boot);
+void frf_hdf_write(unsigned k, int on);                                  /* may AmigaOS write to it? Never more than to its drive */
+int  frf_hdf_kept_ro(const char *name);                                  /* frf_settings.h: saved as write-protected */
 int  frf_folder_add(unsigned unit, const char *name);                   /* a folder AmigaOS can start from; "": the drive itself */
 #endif

@@ -177,6 +177,19 @@ static void swap_bytes(uint32_t at)
     uint8_t *p = HIGH(at);
     for (uint32_t i = 0; i < BLOCK; i += 2) { uint8_t t = p[i]; p[i] = p[i + 1]; p[i + 1] = t; }
 }
+/* Neptune, when it loads a saved setup, takes away every controller the setup does not name. One that was saved on a Pi 3
+ * names the Pi 3's: on a Pi 4 all devices were "removed" then, the keyboard and the mouse with them, until power-off. The
+ * controller that is here stays; the "Remove" button of its preferences goes another way. (In the RAM copy only.) */
+static void neptune_keeps(uint8_t *rom, uint32_t size)
+{
+    static const uint8_t loop[26] = { 0x4a, 0x68, 0x02, 0x98, 0x67, 0x14, 0x2c, 0x4c, 0x4e, 0xae, 0xff, 0xb2, 0x20,
+                                      0x12, 0x67, 0x0e, 0x20, 0x4a, 0x24, 0x40, 0x4a, 0x68, 0x02, 0x98, 0x66, 0xec };
+    for (uint32_t i = 0; i + sizeof loop <= size; i += 2) {
+        if (rom[i] != 0x4a || rom[i + 1] != 0x68 || memcmp(rom + i, loop, sizeof loop)) continue;
+        w16(rom + i + 8, 0x4e71); w16(rom + i + 10, 0x4e71);            /* psdRemHardware */
+        kprintf("[USB] Neptune keeps the controller when it loads a setup\n");
+    }
+}
 static void install(const uint8_t *rom, uint32_t size)
 {
     static uint8_t f0, a8;                              /* mapped by the ROM before */
@@ -221,6 +234,7 @@ static void install(const uint8_t *rom, uint32_t size)
 #else
     usb_all("dwc2usb.device", frf_usb_now);
 #endif
+    if (size == 2097152u) neptune_keeps(HIGH(0xa80000), 2 * BLOCK);
     __asm__ volatile("dsb ish; isb" ::: "memory");
     frf_kick_keys(frf_usb_now);
     kprintf("[BOOT] strap %s\n", frf_kick_hooked ? "reports the boot drives" : "not found, no choice of drive");

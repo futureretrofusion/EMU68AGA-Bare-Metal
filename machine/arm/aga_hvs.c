@@ -996,6 +996,7 @@ void aga_video_set_look(int look)
     /* samo dok su wordovi moji: na desktopu pripadaju RTG driveru, a dl_borrow
        upiše odabrane kernele kad igra preuzme */
     if (video_ok && dl_borrowed) write_kernels();
+    zoom_gen++;                         /* and a list of its own, so the display starts with them */
 }
 void aga_video_set_sharp(int on) { aga_video_set_look(on ? 0 : 1); }
 
@@ -1752,6 +1753,8 @@ static int osd_value(int item)
     case OI_FLICKER: return w;
     case OI_HUD:     return hud_on;
     case OI_RGBLOCK: return rgb_lock;
+    case OI_GPIOJOY: return frf_gpio_joy_on();
+    case OI_HDW1: case OI_HDW2: case OI_HDW3: case OI_HDW4: return frf_files.hdf[item - OI_HDW1].on && !frf_files.hdf[item - OI_HDW1].ro;
     case OI_KICK:    return frf_kick_next;
     case OI_CHIPSET: return frf_machine_next.chipset;
     case OI_VIDEO:   return frf_machine_next.video;
@@ -1983,11 +1986,23 @@ static void osd_change(int item, int dir)
     case OI_USBDRV:  frf_usb_next = !frf_usb_next; return;
     case OI_PPC:     frf_ppc_next = !frf_ppc_next; return;
     case OI_RGBLOCK: rgb_lock = !v; return;
+    case OI_GPIOJOY: frf_gpio_joy_set(!v); return;
     case OI_HDF1: case OI_HDF2: case OI_HDF3: case OI_HDF4: {
         struct frf_hdf *h = &frf_files.hdf[item - OI_HDF1];
         if (!h->on) return;
         for (int k = 0; k < FRF_FILES_HDFS; k++) if (&frf_files.hdf[k] != h && frf_files.hdf[k].boot) { frf_files.hdf[k].boot = 0; frf_hdf_boot((unsigned)k, 0); }
         h->boot = !h->boot; frf_hdf_boot((unsigned)(item - OI_HDF1), h->boot);
+        return;
+    }
+    case OI_HDW1: case OI_HDW2: case OI_HDW3: case OI_HDW4: {
+        struct frf_hdf *h = &frf_files.hdf[item - OI_HDW1];
+        if (!h->on || h->todo == 2) return;
+        h->ro = !h->ro; __atomic_store_n(&h->todo, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    case OI_HDE1: case OI_HDE2: case OI_HDE3: case OI_HDE4: {
+        struct frf_hdf *h = &frf_files.hdf[item - OI_HDE1];
+        if (h->on) __atomic_store_n(&h->todo, h->todo == 2 ? 1 : 2, __ATOMIC_RELEASE);      /* once more: never mind */
         return;
     }
     case OI_ACT_OFF: frf_switch_off(1); return;
@@ -2169,7 +2184,8 @@ void aga_osd_soft_reset(void)
     game_over();
     osd_level=osd_row=osd_cat_row=0;
     hud_on=0;
-    if (set_have) { set_phase = 1; set_touched = 0; set_seen = mbox_now(); hud_on = set_now.hud == 1; }
+    if (set_have) hud_on = set_now.hud == 1;
+    frf_picture_keep();
 }
 
 static void osd_queue(int item, int dir)
@@ -2190,6 +2206,12 @@ void aga_osd_files(void)
     set_pump();
     set_picture();
     if (frf_off && !osd_open) { osd_show(-1); osd_dirty = 1; }    /* its window stays */
+    { extern void frf_gpio_joy_service(void); frf_gpio_joy_service(); }
+    if (osd_help == HELP_UPDATE) {             /* AmigaOS is at work: the page follows */
+        static uint32_t was; const struct frf_um_update *w = update_board();
+        uint32_t is = w ? w->state << 16 | w->percent << 8 | (w->done & 255u) : 0;
+        if (is != was) { was = is; osd_dirty = 1; }
+    }
     if (frf_boot_menu_due()) { osd_show(OSD_CAT_START); osd_dirty = 1; }
     if (fl_service(aga_file_service())) osd_dirty = 1;
 }

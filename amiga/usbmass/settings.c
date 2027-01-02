@@ -166,7 +166,7 @@ static void __attribute__((used, noinline)) heard(ULONG *r asm("a0"), struct frf
     }
     w->count = c + 1;
 }
-static void listen(struct ExecBase *SysBase, struct frf_um_alerts *w)
+static void listen_in(struct ExecBase *SysBase, struct frf_um_alerts *w)
 {
     UWORD *p = AllocMem(32, MEMF_PUBLIC); ULONG old;
     if (!p) return;
@@ -183,10 +183,12 @@ static void listen(struct ExecBase *SysBase, struct frf_um_alerts *w)
     CacheClearU();
     Permit();
 }
+#include "update.c"
 static void __attribute__((used)) saveTask(void)
 {
     struct MsgPort *port = CreateMsgPort(); struct timerequest *t; struct ConfigDev *cfg = 0;
     struct ExpansionBase *ExpansionBase; volatile struct frf_um_save *w;
+    volatile struct frf_um_update *u; ULONG seen;
     if (!port) goto stop;
     t = (struct timerequest *)CreateIORequest(port, sizeof *t);
     if (!t || OpenDevice("timer.device", UNIT_VBLANK, (struct IORequest *)t, 0)) goto stop;
@@ -194,11 +196,15 @@ static void __attribute__((used)) saveTask(void)
     if (ExpansionBase) cfg = FindConfigDev(NULL, FRF_UM_VENDOR, FRF_UM_PRODUCT);
     if (!cfg || !cfg->cd_BoardAddr) goto stop;
     w = (volatile struct frf_um_save *)((UBYTE *)cfg->cd_BoardAddr + FRF_UM_SAVE_OFFSET);
-    listen(EXEC_BASE_NAME, (struct frf_um_alerts *)((UBYTE *)cfg->cd_BoardAddr + FRF_UM_ALERT_OFFSET));
+    listen_in(EXEC_BASE_NAME, (struct frf_um_alerts *)((UBYTE *)cfg->cd_BoardAddr + FRF_UM_ALERT_OFFSET));
+    u = (volatile struct frf_um_update *)((UBYTE *)cfg->cd_BoardAddr + FRF_UM_UPDATE_OFFSET);
+    seen = u->magic == FRF_UM_UPDATE_MAGIC ? u->ask : 0;             /* asked before a reset: no longer */
+    if (u->magic == FRF_UM_UPDATE_MAGIC && u->done != seen) { u->error = FRF_UPE_START; u->state = FRF_UP_FAILED; u->done = seen; }
     for (;;) {
         ULONG ask;
         t->tr_node.io_Command = TR_ADDREQUEST; t->tr_time.tv_secs = 0; t->tr_time.tv_micro = 250000;
         DoIO((struct IORequest *)t);
+        update_look(u, &seen);
         if (w->magic != FRF_UM_SAVE_MAGIC || (ask = w->ask) == w->done) continue;
         w->result = s_save(w);
         w->done = ask;

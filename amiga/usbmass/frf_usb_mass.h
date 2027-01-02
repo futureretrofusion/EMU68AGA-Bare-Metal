@@ -77,6 +77,24 @@ struct frf_um_alerts {
     struct frf_um_alert a[FRF_ALERTS];
 };
 
+/* a newer kernel from GitHub, asked for in the menu (amiga/usbmass/update.c): AmigaOS has the network, and the card */
+#define FRF_UM_UPDATE_OFFSET 0x2c00u
+#define FRF_UM_UPDATE_MAGIC  0x46525531u /* "FRU1" */
+enum { FRF_UP_NONE, FRF_UP_LOOKING, FRF_UP_LATEST, FRF_UP_NEWER, FRF_UP_LOADING, FRF_UP_WRITING, FRF_UP_READY, FRF_UP_FAILED };
+enum { FRF_UPE_NONE, FRF_UPE_START, FRF_UPE_NET, FRF_UPE_SSL, FRF_UPE_CLOCK, FRF_UPE_HOST, FRF_UPE_CERT, FRF_UPE_HTTP, FRF_UPE_ANSWER,
+       FRF_UPE_MEMORY, FRF_UPE_SUM, FRF_UPE_CARD, FRF_UPE_CONFIG, FRF_UPE_KERNEL, FRF_UPE_ROOM, FRF_UPE_WRITE };
+#define FRF_UP_LINES 11
+#define FRF_UP_WIDTH 68
+struct frf_um_update {
+    volatile uint32_t magic, ask, done, what;       /* ask goes up; what: 1 look, 2 install what was found */
+    volatile uint32_t state, error, detail, percent;
+    volatile uint32_t rc, found;                    /* release candidate: this kernel's, the newest one's */
+    char repo[48], mark[16], board[8];              /* on GitHub; "-Pi3-RC"; "pi3": its part of config.txt */
+    char running[24];                               /* "Pi3 RC66": stands in this kernel's file */
+    char tag[40], file[40];                         /* what was found; what it is called on the card */
+    char news[FRF_UP_LINES][FRF_UP_WIDTH + 4];
+};
+
 #define FRF_UM_IDLE   0u
 #define FRF_UM_REQ    1u
 #define FRF_UM_BUSY   2u

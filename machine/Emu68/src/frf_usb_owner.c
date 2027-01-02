@@ -58,5 +58,6 @@ __attribute__((weak)) int frf_hdf_add(unsigned k, uint32_t lba, uint32_t n) { (v
 __attribute__((weak)) uint32_t frf_hdf_lba(unsigned k, uint32_t b) { (void)k; return b; }
 __attribute__((weak)) int frf_hdf_end(unsigned k, int rdb, uint32_t type, int boot) { (void)k; (void)rdb; (void)type; (void)boot; return 0; }
 __attribute__((weak)) void frf_hdf_drop(unsigned k) { (void)k; }
+__attribute__((weak)) void frf_hdf_write(unsigned k, int on) { (void)k; (void)on; }
 __attribute__((weak)) void frf_hdf_boot(unsigned k, int boot) { (void)k; (void)boot; }
 unsigned __attribute__((weak)) frf_msc_mounted(void) { return 0; }

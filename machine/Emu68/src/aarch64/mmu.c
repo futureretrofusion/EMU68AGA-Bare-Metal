@@ -352,7 +352,7 @@ void mmu_init()
             /* The settings menu's two pictures. The HVS reaches the first
                gigabyte only. */
             if (frf_menu_phys == 0 && size > (64u << 20) && addr + size <= 0x40000000) {   /* a Pi 4 has more blocks: the lowest */
-                frf_menu_bytes = 8u << 20;
+                frf_menu_bytes = 12u << 20;                /* two windows of 1280 x 1040, on a 1920 x 1080 display */
                 size -= frf_menu_bytes + (2u << 20);       /* and the mouse pointer's */
                 frf_menu_phys = addr + size;
                 update_needed = 1;

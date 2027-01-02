@@ -207,6 +207,7 @@ static volatile uint32_t frf_pad_fullbuttons[2];
 static volatile uint16_t frf_pad0_joy;
 static volatile uint8_t frf_pad0_fire;
 static volatile uint64_t frf_mouse_moved, frf_pad0_moved;       /* when, CNTVCT */
+#include "frf_gpio_joy.h"
 static uint64_t frf_in_now(void) { uint64_t t; __asm__ volatile("mrs %0, CNTVCT_EL0" : "=r"(t)); return t; }
 /* CPU0: has a game taken the machine from AmigaOS? Its count of started tasks stands still then. */
 static int frf_os_stands(uint64_t now, uint64_t hz)
@@ -229,12 +230,17 @@ static int frf_os_stands(uint64_t now, uint64_t hz)
    a game has the machine; its true position comes back with the next movement, and AmigaOS always gets it. */
 static uint16_t frf_port1_dat(void)
 {
-    const uint16_t pad = __atomic_load_n(&frf_pad0_joy, __ATOMIC_ACQUIRE);
+    uint16_t wired = gj_dat(gj_state(0)), pad;
     const uint16_t v = __atomic_load_n(&frf_joydat[0], __ATOMIC_ACQUIRE);
     static uint64_t hz;
     if (!hz) __asm__ volatile("mrs %0, CNTFRQ_EL0" : "=r"(hz));
     const uint64_t now = frf_in_now(), m = frf_mouse_moved, p = frf_pad0_moved;
     const int game = frf_os_stands(now, hz);                    /* always: AmigaOS is seen here first */
+    /* the mouse and a joystick wired to this port: in AmigaOS the one that moved last has it */
+    static uint16_t wired_was; static uint64_t wired_moved;
+    if (wired != wired_was) { wired_was = wired; wired_moved = now; }
+    if (!game && m > wired_moved) wired = 0;
+    pad = wired ? wired : __atomic_load_n(&frf_pad0_joy, __ATOMIC_ACQUIRE);
     if (pad) return pad;
     if (!(v & 0x0303u) || !game || (now - m < hz / 4u && p <= m)) return v;
     return (uint16_t)((((v >> 8) + 2u) & 0xfcu) << 8 | (((v & 0xffu) + 2u) & 0xfcu));
@@ -246,6 +252,7 @@ static uint8_t frf_virtual_ciaa_buttons_value(void)
     extern int frf_usb_early_startup_active(void);
     if ((frf_fire_bits & 1u) || frf_pad0_fire || frf_usb_early_startup_active()) v &= (uint8_t)~0x40u;
     if (frf_fire_bits & 2u) v &= (uint8_t)~0x80u;
+    if (gj_on) { if (gj_state(0) & 0x10u) v &= (uint8_t)~0x40u; if (gj_state(1) & 0x10u) v &= (uint8_t)~0x80u; }
     return v;
 }
 uint8_t aga_virtual_ciaa_buttons(void)
@@ -304,7 +311,7 @@ static uint16_t frf_virtual_potgor_value(void)
     extern int frf_usb_early_startup_active(void);
     if (frf_usb_early_startup_active()) mb |= 3u;
     uint16_t pad = __atomic_load_n(&frf_pad_potgor[0],__ATOMIC_ACQUIRE) |
-                   __atomic_load_n(&frf_pad_potgor[1],__ATOMIC_ACQUIRE);
+                   __atomic_load_n(&frf_pad_potgor[1],__ATOMIC_ACQUIRE) | gj_pot();
     return frf_potgor_model(pg,mb,pad);
 }
 
@@ -387,7 +394,8 @@ static uint16_t hook_ext_read(void *u, uint32_t reg)
     }
     if (reg == JOY1DAT) {
         __atomic_fetch_add(&frf_guest_joy1_reads,1u,__ATOMIC_RELAXED);
-        return __atomic_load_n(&frf_joydat[1], __ATOMIC_ACQUIRE);
+        const uint16_t wired = gj_dat(gj_state(1));
+        return wired ? wired : __atomic_load_n(&frf_joydat[1], __ATOMIC_ACQUIRE);
     }
     if (reg == POTGOR) return frf_virtual_potgor_value();
     if (reg == SERDATR) return frf_ser_datr();

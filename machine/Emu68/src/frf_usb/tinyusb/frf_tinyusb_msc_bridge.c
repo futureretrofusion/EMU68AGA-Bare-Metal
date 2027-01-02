@@ -197,6 +197,7 @@ static uint32_t hdf_find(unsigned k,uint32_t b,uint32_t *n)     /* where block b
 }
 uint32_t frf_hdf_lba(unsigned k,uint32_t b){ return hdf_find(k,b,0); }
 void frf_hdf_boot(unsigned k,int boot){ if(k<HDFS && hd[k].on){ un[hd[k].unit].boot=(uint8_t)boot; umod=1; } }
+void frf_hdf_write(unsigned k,int on){ if(k<HDFS && hd[k].on){ un[hd[k].unit].wp=(uint8_t)(!on || un[hd[k].parent].wp); umod=1; } }
 int frf_hdf_end(unsigned k,int rdb,uint32_t type,int boot)
 {
     unsigned i=FRF_UM_MAX_UNITS; const uint32_t cyl=hd[k].n/32u;
