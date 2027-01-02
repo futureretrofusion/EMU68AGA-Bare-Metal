@@ -14,22 +14,38 @@ PiStorm and AGA-PiStorm have already shown how much of an Amiga can run in softw
 
 Our role is to adapt and integrate the existing emulation for standalone use, and improve compatibility as development continues. Credit for the underlying work belongs to **Emu68, AGA-PiStorm and their contributors**, with further acknowledgements below.
 
-## Latest version: 1.129-Pi3 RC64 (experimental)
+## Latest version: 1.129-Pi3 RC68 (experimental)
 
 > **This is an experimental test version.** Expect faults, keep a backup of your SD card and keep your old kernel to
 > go back to. We need people to test it: please
 > [report what works and what does not](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/issues).
 
-**[Download the kernel](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/releases/tag/v1.129-Pi3-RC64)** | **[Source of this version](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/tree/v1.129-Pi3-RC64)**
+**[Download the kernel](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/releases/tag/v1.129-Pi3-RC68)** | **[Source of this version](https://github.com/futureretrofusion/EMU68AGA-Bare-Metal/tree/v1.129-Pi3-RC68)**
 
 | Part | Version |
 |---|---|
-| EMU68AGA Bare Metal (our software) | 1.129-Pi3 RC64, 1 January 2027 |
+| EMU68AGA Bare Metal (our software) | 1.129-Pi3 RC68, 2 January 2027 |
 | Emu68, the processor | **26.0**, by Michal Schulz and contributors |
 | AGA-Storm, the chipset | **1.129**, selected parts, by Astair86 |
 | PowerPC | from Emu68 26.0, `powerpc.library` 17.15 |
 
-**Fixed since RC52**
+**New since RC64**
+
+- **Check for updates**: F12 > System > **Check for updates** looks for a newer version here on GitHub, shows what is new and can
+  install it. It looks only when you ask. The download is checked against GitHub's checksum, your old kernel stays on the card, and
+  `config.txt` is kept as `config.before-update.txt`. It needs AmigaOS with a network connection and AmiSSL 5.
+- **Two joysticks on the GPIO pins**: plain 9-pin joysticks wired to the Pi, with up to three buttons. Switch them on in
+  F12 > Controllers. Wiring: [GPIO joysticks](docs/GPIO_JOYSTICKS.md).
+- **Hard disk files**: a page of their own in the menu, with a write-protect switch and eject for each .hdf.
+- **A larger menu window**.
+
+**Fixed since RC64**
+
+- **Neptune**: a Neptune setup saved on another machine no longer makes it drop the Pi's USB controller and lock up.
+- **PAL/NTSC, Shape and Look** are right from power-on, not only after a warm reset. Your saved picture settings also win over
+  those a start-up script sets.
+
+**Fixed in RC64**
 
 - **PowerPC with Kickstart 3.1** no longer crashes at start-up (alert 8000 0006). The PowerPC library called an exec function,
   `NewMinList()`, that Kickstart 3.1 does not have.
@@ -40,7 +56,7 @@ Our role is to adapt and integrate the existing emulation for standalone use, an
 - **Save settings** no longer needs the `sdhc` overlay in `config.txt`.
 - **A USB device that fails to start** no longer holds up the others.
 
-**New since RC52**
+**New in RC64**
 
 - **Early Startup**: press Ctrl + Shift + F12 just after a reset, or choose F12 > Start-up > **Early Startup menu**. Before, the
   keys counted only in the moment before AmigaOS started.
@@ -64,7 +80,8 @@ Our role is to adapt and integrate the existing emulation for standalone use, an
 
 | Works on a real Pi 3 | Tested in an emulator only, or not confirmed yet |
 |---|---|
-| RC52, the release before this one, starts and runs | The fixes of this version, see the release notes |
+| This version (RC68) starts and runs | Some of its fixes, see the release notes |
+| GPIO joysticks | Installing an update from the menu |
 | | Save settings with the kernel in a folder |
 | Menu on F12, also in games (Neptune off) | Neptune on: our USB taking over when a game starts |
 | PowerPC: the WarpOS program UltimatePPC (RC44) | Starting from a USB drive or a folder on it |
@@ -72,8 +89,8 @@ Our role is to adapt and integrate the existing emulation for standalone use, an
 | Save states | Keeping the settings over power-off |
 | Pictures with the PowerPC on (no more alert 0100 000F) | Warp3D; sound and USB while the PowerPC is busy |
 
-Everything else about this version is in the [release notes](RELEASE_NOTES_v1.129-Pi3-RC64.md); how to build it is in
-[docs/BUILD_1.129-Pi3-RC64.md](docs/BUILD_1.129-Pi3-RC64.md).
+Everything else about this version is in the [release notes](RELEASE_NOTES_v1.129-Pi3-RC68.md); how to build it is in
+[docs/BUILD_1.129-Pi3-RC68.md](docs/BUILD_1.129-Pi3-RC68.md).
 
 ### Keys
 
@@ -165,7 +182,7 @@ install that package on this independent FRF bare-metal system.
 
 ## Other Raspberry Pi models
 
-- [Raspberry Pi 4](https://github.com/futureretrofusion/EMU68AGA-Pi4-Bare-Metal), now at 1.129 RC64
+- [Raspberry Pi 4](https://github.com/futureretrofusion/EMU68AGA-Pi4-Bare-Metal), now at 1.129 RC68
 - [Raspberry Pi 5](https://github.com/futureretrofusion/EMU68AGA-Pi5-Bare-Metal)
 
 ## Start here
@@ -177,6 +194,7 @@ install that package on this independent FRF bare-metal system.
 
 ### Older versions
 
+- [v1.129 RC64](RELEASE_NOTES_v1.129-Pi3-RC64.md) — notes.
 - [v1.129 RC52](RELEASE_NOTES_v1.129-Pi3-RC52.md) — notes.
 - [v1.128 RC50](RELEASE_NOTES_v1.128-Pi3-RC50.md) — notes.
 - [v1.125 RC19](RELEASE_NOTES_v1.125-Pi3-RC19.md), [v1.124 RC4](RELEASE_NOTES_v1.124-Pi3-RC4-RTG-GridFix.md),
